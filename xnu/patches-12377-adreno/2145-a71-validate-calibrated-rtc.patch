@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index af82012..9db7078 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -562,14 +562,14 @@ sweetSetCalendarFromRtc(void)
+ 		}
+ 		if (low == b[0]) {
+ 			uint32_t secs = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+-			if (secs < 86400u) {
+-				IOLog("SWEET RTC: PM6150 RTC %u s: too small, calendar left alone\n", secs);
+-				return;
+-			}
+ 			/* 0195: the RTC counts from an old date on this phone but keeps counting;
+ 			 * the packager adds the difference it read from TWRP. */
+ 			uint32_t offset = 0;
+ 			(void)PE_parse_boot_argn("sweetrtcoff", &offset, sizeof(offset));
++			if (offset > UINT32_MAX - secs || secs + offset < 86400u) {
++				IOLog("SWEET RTC: counter %u s with offset %u s out of range, calendar left alone\n", secs, offset);
++				return;
++			}
+ 			secs += offset;
+ 			clock_set_calendar_microtime((clock_sec_t)secs, 0);
+ 			clock_sec_t bs = 0;

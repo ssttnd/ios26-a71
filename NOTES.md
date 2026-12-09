@@ -3509,3 +3509,43 @@ on hold (state above).
   `build/2144-metal-depth-only.payload` SHA-256 `2ab5decd2fbdbd1d3db08ebae61c18d0f8d3a42a095d8cc5a4d680cb3ff7b9fd`.
   New boot log starts at byte `259300589`; package applied 10/10 and `exec a71-widget-query` appeared at
   line 3510430. The standalone job writes to `/private/var/mobile/Library/Logs/a71-widget-query.log`.
+
+## 2026-12-09 — offline wallpaper and icon triage
+
+- Compared `shot-2144-current.png` (black backdrop) with
+  `shot-2144-linked-desktop.png` (wallpaper visible). Reminders, News and
+  Health are blank in both, so visible wallpaper does not resolve the icon
+  symptom. The two white widget tiles also appear in both.
+- `boot-wallok.txt`, `boot-2144.txt` and `boot-2144-ref.txt` all contain
+  Mercury `Captured levelset` events. A capture event in a whole log is
+  insufficient to prove the home poster was presented at screenshot time.
+  Earlier 128 MiB runs showed import/drawable failures. The current report
+  still needs a fresh trace tied to the screenshot and active boot.
+- Texture-view errors were reproduced and fixed for the observed 10→1
+  case, but blank glyphs persisted after that build. Depth-only support was
+  built and its package applied as recorded above. No fresh test on the
+  current phone, CI run, or device writes in this review. Windows had no A71
+  console port.
+
+- After the owner rebooted, Windows enumerated COM7. Captured the black lock
+  screen at 19:35:27 and the black home screen at 19:36:04; the latter has
+  blank Reminders, News and Health tiles, dark Calendar/Clock and white widgets.
+  Mercury logged two levelset captures during the lock-screen sample, so the
+  black image can occur even with a levelset capture. Investigate the poster
+  scene's layers and compositor handoff. The boot log links
+  `clampToEdges_v1` and logs scratch loads, which do not establish a shader
+  failure. `chronod` still emits `Unknown extension process` for widgets.
+  Captures and USB logs are local and ignored. No build, flash or cache reset.
+
+## 2026-12-09 — RTC validation and current graphics failures
+
+- The fresh boot reports PM6150 RTC 846/848 s, rejected before the configured
+  offset is applied. Launchd starts with an epoch timestamp. At uptime 117 s,
+  `timed` sets the date to December 9. Patch 2145 checks the calibrated sum,
+  rejecting overflow and values below one day. It needs a fresh offset
+  measured from TWRP for the current counter. The old boot offset is stale.
+- The black wallpaper persists after time synchronizes. SpringBoard logs
+  `Poster scene is not ready: no content` for lock and home. Mercury later
+  captures layers. Compare rendered surfaces with SpringBoard presentation
+  in a matched trace before changing the native Metal backend. No verified
+  fix yet for the missing icon glyphs or WidgetKit extension registration.
