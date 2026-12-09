@@ -3567,3 +3567,54 @@ on hold (state above).
   Caller-owned memory and planar surfaces keep their supplied layout.
   Device verification is pending. Mercury's captured 4608-byte pitch is
   already aligned, so this patch does not explain the black poster.
+- Patch 2146 is `fbc995f`. Combined kernel CI `48327585450` was running
+  at handoff. The normalized patch applies after 2143. No on-device write.
+  The newer trace shows SpringBoard completing a home snapshot update
+  after logging that atomic swapping is unsupported, so the swap warning
+  alone does not establish the cause. Boot time jumped from 113 seconds
+  after the epoch when timed synchronized it. The current USB log did not
+  capture an AuthKit or Store error domain for the reported sign-in failure.
+- Owner reports the UI message `An unknown error occurred`. The captured
+  boot only forwards graphics-related userland logs. For the next authorized
+  boot test preserve the hardware options and include `Preferences,akd,
+  accountsd,amsaccountsd,appstored,storekitd,trustd,mobileactivationd`
+  in the packer's comma-separated `--dtlog` process list. Reproduce after
+  timed synchronizes. Keep only error domains/codes in the shared handoff.
+- Prepared local `build/a71-ios26-2144-account-trace.img` from the verified
+  2144 capture image (F1F1AA7D…). SHA-256
+  `179064369bda5d595801e2c85841522c20d3dcdc49eb9467d270bb4547eb4e7a`.
+  Kept the kernel segments, shim, DTB and hardware boot arguments;
+  included App Store in the 96-byte process filter and disabled raw
+  payload application for this diagnostic boot. Verified by unpacking.
+  The image uses the previous kernel and was not installed.
+- Owner authorized installation of the icon patch. USB command entered
+  TWRP, where the full 64 MiB boot partition was backed up and matched
+  the device SHA-256. The boot image prefix matches the verified 2144
+  base. Read both current Mercury ATX snapshots through TWRP without
+  mounting userdata. They are identical 16,392-byte files with a zero
+  FILL record. The current snapshots already contain black, even though
+  the capture completed. Trace Mercury rendering and readback before
+  changing the SpringBoard compositor.
+- CI `48327585450` passed. Artifact `16299051647` matched its kernel
+  SHA-256 and both RTC and pitch patch hashes in the staged series. A71 boot
+  readback matched `9c3a6aa00436f1662ddbdcd2a3144567287d066d92f672f6f6507887f6871c5f`.
+  RTC populated the calendar before SpringBoard started. At 20:09:36 the
+  home capture shows wallpaper, with several blank icons and both white
+  widget placeholders. The owner confirmed the wallpaper and bad icons.
+  The same trace shows surface 33 imported as RGBA16F 87x87, pitch 768.
+- Owner then approved moving the icon cache. TWRP verified a single move to
+  `com.apple.IconsCache.before-2146-20261209` (payload SHA-256
+  `65ef0c3e6ef1e8f75b15781bb4f611ddbc187d780f373401f397ebf55f0f756e`).
+  The same 2146 kernel with mount-time payload enabled matched boot
+  readback `96c7140f26b87f01cd892802b4aaefe906963cdce084d63532b1b19bd7f0d238`.
+- Cache move applied `1/1 errno=0 sync=0 clear=0`; iOS booted with the RTC
+  seeded again. Verified new RGBA16F surface imports after the cache move.
+  At 20:13:34 the device was still on the lock screen with a black poster
+  despite the test swipe. Wallpaper had visibly worked before the cache
+  reboot, so stability across boots remains open. Home icon appearance
+  after the move and Apple Account login have not been verified yet.
+- Passive home capture at 20:15:37 after the cache move shows Reminders,
+  News and Health with their glyphs restored. The two large widget tiles
+  are still blank, and wallpaper remains black on the home screen. Owner
+  reports intermittent gray squares. The captured frame does not identify
+  which smaller squares they mean. No further device writes or UI gestures.
