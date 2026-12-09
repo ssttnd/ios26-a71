@@ -3509,3 +3509,34 @@ on hold (state above).
   `build/2144-metal-depth-only.payload` SHA-256 `2ab5decd2fbdbd1d3db08ebae61c18d0f8d3a42a095d8cc5a4d680cb3ff7b9fd`.
   New boot log starts at byte `259300589`; package applied 10/10 and `exec a71-widget-query` appeared at
   line 3510430. The standalone job writes to `/private/var/mobile/Library/Logs/a71-widget-query.log`.
+
+## App Store diagnostics on iOS 26.6.2 (23G90)
+
+- Desktop checkout `ios26-a71` at `8836cb4` was the base for the
+  `codex/a71-appstore-diagnostics` worktree. The sibling `ios-a71` is the
+  older iOS 16 checkout.
+- The local reference HFSX image reports iOS 26.6.2 (23G90) and contains
+  `com.apple.AppStore` plus 692 merged launchd jobs. Its relevant binaries
+  report ARM64E. The reference image declares `com.apple.fairplayd.H2`.
+  Saved `ios26-full-cpu-first.txt` shows 26 exec events for it.
+  `boot-2144.txt` shows exec events for `appstored`, `storekitd`,
+  `accountsd`, `akd`, `amsaccountsd`, `installd` and
+  `installcoordinationd`, with no FairPlay H2 exec event in that capture.
+  Earlier captures include `exec AppStore`. Each exec event shows only a
+  process start. The iOS 16 `MID is invalid` report is historical.
+- Redfin commit `7a34e4d1768b58dde51c652464e1001c90f9d7e2` adds
+  2,142 lines across 13 files for iOS 16.7.16 on Pixel 5. Its build targets
+  arm64-apple-ios16.0 and uses an iOS SDK, clang, Rust/Cargo, Unicorn
+  and separate Commerce/CoreFP assets at runtime. Its Objective-C hooks
+  depend on private Apple runtime interfaces. Target CPU family alone
+  establishes neither private ABI compatibility nor server acceptance.
+- Run `python tools/a71-appstore-diagnose.py IMAGE [LOG ...]` on Windows.
+  It reads a local HFS+/HFSX image and counts console exec/crash events
+  without printing raw log messages. Python 3.11 byte-compilation and
+  execution against the 23G90 reference image and saved logs passed.
+- Device verification is pending. Capture one timed session for catalog
+  load, Apple Account sign-in through the stock UI, then Get, installation
+  and first launch of a free app. Correlate failures with network/time/TLS,
+  AuthKit and account services, then App Store and installation services.
+  Retain timestamps and error domains/codes with account identifiers and
+  tokens removed from shared output. No device image was built or flashed.
