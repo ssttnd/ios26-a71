@@ -3549,3 +3549,21 @@ on hold (state above).
   captures layers. Compare rendered surfaces with SpringBoard presentation
   in a matched trace before changing the native Metal backend. No verified
   fix yet for the missing icon glyphs or WidgetKit extension registration.
+- Patch 2145 is `fa2fc1a`; A71 XNU 26 CI `48326366155` was in progress
+  at handoff. The patch applied cleanly after the existing RTC changes
+  in a local copy of SweetBattery.cpp. No image was installed.
+- More precise icon evidence: the fresh USB capture at 19:35:12 shows
+  FD618 refusing IOSurface 31 for an 87x87 RGBA16F texture, followed by
+  `RBDrawable: no surface, dropping frame`. It reports acceptable pitch and
+  shape. The surface import path needs investigation; the trace does not
+  associate this individual frame with a specific app icon.
+
+- Freedreno's linear import checks texel size times GMEM width alignment
+  (minimum 64 bytes on A6xx). The captured 8-byte RGhA surface has a pitch
+  of 704 bytes, which fails the 128-byte requirement. Patch 2146 pads
+  packed kernel-owned RGhA surfaces before allocation and reports the
+  resulting pitch through the existing IOSurface layout. The captured
+  87x87 case becomes 768 bytes per row and 81,920 bytes with 16 KiB pages.
+  Caller-owned memory and planar surfaces keep their supplied layout.
+  Device verification is pending. Mercury's captured 4608-byte pitch is
+  already aligned, so this patch does not explain the black poster.
