@@ -210,64 +210,15 @@ static void IRestartStalePosterBoard(void) {
     free(list);
 }
 
-// Wallpaper. While the live poster sleeps SpringBoard shows a saved picture of it (RuntimeSnapshot-home/lock.atx). At boot
-// it takes that picture as soon as the poster's scene has layers, but Mercury draws its first frame later on the A71: the
-// picture was saved empty and stayed on the screen as a black wallpaper. Every new picture is checked here; for an empty
-// one SpringBoard's own "needs a new snapshot" is raised again until the poster has drawn. Preference CheckWallpaper.
-static IMP IOrigPostprocess;
-
-static int ISnapshotMax(UIImage *image) {     // brightest colour value of the picture, -1 = cannot tell
-    if (![image isKindOfClass:UIImage.class] || image.size.width < 1) return -1;
-    enum { N = 24 };
-    uint8_t px[N * N * 4] = {0};
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef c = CGBitmapContextCreate(px, N, N, 8, N * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(cs);
-    if (!c) return -1;
-    UIGraphicsPushContext(c);
-    [image drawInRect:CGRectMake(0, 0, N, N)];
-    UIGraphicsPopContext();
-    CGContextRelease(c);
-    int most = 0;
-    for (int i = 0; i < N * N * 4; i++)
-        if ((i & 3) != 3 && px[i] > most) most = px[i];
-    return most;
-}
-
-static void ICheckSnapshot(id vc, UIImage *image) {
-    static char key;
-    const int most = ISnapshotMax(image);
-    const long variant = ((long (*)(id, SEL))objc_msgSend)(vc, NSSelectorFromString(@"variant"));
-    __weak id weak = vc;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        id self = weak;
-        if (!self) return;
-        int tries = [objc_getAssociatedObject(self, &key) intValue];
-        ILOG("wallpaper picture: variant %ld brightest %d after %d empty", variant, most, tries);
-        if (most != 0) {
-            objc_setAssociatedObject(self, &key, nil, OBJC_ASSOCIATION_RETAIN);
-            return;
-        }
-        if (tries >= 30) return;              // a wallpaper that really is black
-        objc_setAssociatedObject(self, &key, @(tries + 1), OBJC_ASSOCIATION_RETAIN);
-        const int64_t wait = tries < 5 ? 2 : 10;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            id again = weak;
-            if (again) ((void (*)(id, SEL, id))objc_msgSend)(again, NSSelectorFromString(@"setNeedsNewSnapshot:"), @"A71: the last one was empty");
-        });
-    });
-}
-
-static void IInstallWallpaperCheck(void) {
-    SEL sel = NSSelectorFromString(@"postprocessNewSnapshot:orSnapshotBundle:colorStatistics:metadata:completion:");
-    IHook(@"PBUIPosterVariantViewController", sel, NO, ^(id self, id image, id bundle, id stats, id metadata, id done) {
-        @try {
-            ICheckSnapshot(self, image);
-        } @catch (NSException *e) {
-            ILOG("wallpaper check: %@", e);
-        }
-        ((void (*)(id, SEL, id, id, id, id, id))IOrigPostprocess)(self, sel, image, bundle, stats, metadata, done);
-    }, &IOrigPostprocess);
+// Wallpaper. While the live poster sleeps SpringBoard shows a saved picture of it (RuntimeSnapshot-home/lock). It asks for
+// ATX: ASTC 4x4 "pre-twiddled", i.e. already in the memory order of Apple's GPU. On the A71 ImageIO writes that file with
+// an empty astc chunk (length 0, seen in every such file), although the picture handed to it is fine; backboardd then
+// gets nothing to show and the wallpaper is black. The same class offers PNG, which needs no Apple GPU.
+// Preference WallpaperPNG (default YES).
+static void IInstallWallpaperFormat(void) {
+    IHook(@"PUIImageOnDiskFormat", NSSelectorFromString(@"defaultATX"), YES, ^id(id self) {
+        return ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"png"));
+    }, NULL);
 }
 
 __attribute__((constructor)) static void IInit(void) {
@@ -299,7 +250,7 @@ __attribute__((constructor)) static void IInit(void) {
         }
         @try {
             IInstall();
-            if (!p[@"CheckWallpaper"] || [p[@"CheckWallpaper"] boolValue]) IInstallWallpaperCheck();
+            if (!p[@"WallpaperPNG"] || [p[@"WallpaperPNG"] boolValue]) IInstallWallpaperFormat();
         } @catch (NSException *e) {
             ILOG("install: %@", e);
         }
