@@ -1,8 +1,8 @@
 --- a/userland/src/redwoodmetal.m
 +++ b/userland/src/redwoodmetal.m
-@@ -969,6 +969,138 @@
- 
- static char sweet_nocopy_key;
+@@ -1138,6 +1138,138 @@
+ }
+ @end
  
 +/*
 + * How a compressed texture lies in memory the CPU fills. ImageIO asks for this when it writes an
@@ -139,7 +139,7 @@
  @implementation SweetNativeMetalDevice
  
  + (void)load
-@@ -1479,20 +1611,21 @@
+@@ -1655,20 +1787,21 @@
   *
   * A texture LAYOUT answers bytes-per-row, image stride, size and alignment for a descriptor
   * without allocating anything, so CoreAnimation can size an IOSurface before it has a texture.
@@ -171,7 +171,7 @@
  }
  
  /*
-@@ -1529,25 +1662,47 @@
+@@ -1705,25 +1838,47 @@
   * is a line in the log -- mediaserverd died 43 times on the one above this before it was
   * answered at all.
   *
