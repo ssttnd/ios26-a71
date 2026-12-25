@@ -86,6 +86,10 @@ From TWRP. `SWEET HFSINC` lines in the USB log mean the volume is damaged: repai
 4. `a71-hfs-diffmap.py ADB_EXE build/ios26-root-a71-23G90.img`: system files must still match the image. If not,
    `a71-hfs-restore-extents.py`.
 
+5. `a71-hfs-stale-extents.py ADB_EXE` must report 0 records. fsck keeps such records and they bring the damage back.
+   Remove them with `a71-hfs-purge-extents.py ADB_EXE [--empty WAL_PATH] [--write]` (owner's OK), then fsck again.
+   Purging first also leaves `fsck -y` no overlaps to move, which avoids its copy bug.
+
 Journal: `tools/a71-hfs-enable-journal.py ADB_EXE [--write]` turns it on once `/.journal` and `/.journal_info_block`
 exist and the volume is clean. On a journaled volume an unclean reset leaves transactions in the journal, and our
 readers and fsck in TWRP then see an older state: reboot iOS cleanly before reading or repairing.
@@ -104,7 +108,16 @@ The iOS 26 job (`native-metal.yml`, input `ios26=true`) compiles DC28088's `Swee
 that job (`ios26-*.patch`). Generate patches against a tree made from `build/buffer-texture-base` plus the earlier
 patches, and keep each file's original line endings (the donor files are CRLF there, LF in CI; git stores LF).
 
+## Remote access and screenshots over Wi-Fi
+
+With iOS booted and on Wi-Fi (about 60-90 s after the start): `python -X utf8 tools/a71-ssh.py run COMMAND`,
+`... shot OUT.png` (540x1200, owner's rule: use this one, not the small USB frame), `... swipe X1 Y1 X2 Y2 [MS]`
+(points, 375x812), `... run '/usr/local/bin/sweetreboot recovery'` (TWRP, also when USB is dead).
+Key login only, with the project key in ignored `research/ios26/`.
+
 ## USB screenshots (xnu 2126)
+
+Fallback when Wi-Fi is down: 180x400 only.
 
 Build with `--usb --usb-shot`. With the USB logger running, send
 `a71:shot` through `logs/usb-command.txt`. The phone sends a downscaled

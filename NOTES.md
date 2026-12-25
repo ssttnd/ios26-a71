@@ -3637,7 +3637,7 @@ on hold (state above).
 - Metadata backup before the repair: `build/hfs-meta-1225/` (375 MB, 14 extents, hashes match the phone).
 - Owner approved the repair and the journal. `fsck.hfsplus -f -y` on the size-limited loop: repaired, exit 0; a
   second `-n` is clean (`build/fsck-y-1225.txt`). Rescan: 0 bad, 0 overlapping; header `0x80000100`.
-- **That `fsck -y` damaged system files (measured, not yet repaired on the phone).** `a71-hfs-diffmap.py` +
+- **That `fsck -y` damaged system files (measured; repaired, see below).** `a71-hfs-diffmap.py` +
   `a71-hfs-filecmp.py` after it: 206 of 211 candidate system files match, dyld cache subfiles `.21 .29 .31
   .35.dyldlinkedit .64` differ (reference image checked against the IPSW copy). Cause: fsck moved 17 runs (1368 blocks)
   of the overlapping files, and each copy went from `old mod 2^20` to `new mod 2^20` blocks (byte offsets cut to
@@ -3645,8 +3645,25 @@ on hold (state above).
   The moved `/private/var` files (WALs, tracev3) hold stale blocks; their data is still at the old blocks.
 - So the 7 dyld cache subfiles "damaged" on 2026-11-27 were very likely the same bug after that day's `-y` (5 of the 7
   are the same files), and the 68 files moved then probably never got their data back (guess, not checkable now).
-- Fix ready, dry run OK, **needs the owner's OK**: `tools/a71-hfs-redo-fsck-copies.py ADB IMAGE
-  build/dsc-1225/moves.json build/dsc-1225/before --write` (30 ranges, 2712 blocks, originals saved in that folder).
-  Must run before iOS mounts the volume again. Then recheck with filecmp and `fsck -n`, then the journal.
+- Owner approved; `tools/a71-hfs-redo-fsck-copies.py --write` before iOS mounted the volume: 30 ranges, VERIFY OK.
+  Recheck: 211/211 system files SAME, 0 overlaps, `fsck -n` clean. Next iOS boot: **0 HFSINC** (349 before), Calendar
+  and Clock icons painted.
+- **Why the damage comes back (found):** the extents overflow B-tree keeps records past the end of three WAL files
+  (`tasks.sqlite-wal`, `knowledgeC.db-wal`, `CloudKitMetadata-wal`), left by failed truncations; the reference image
+  has none. fsck and the old scan ignore them. When the file grows past such a record, the record's blocks count as
+  the file's again although they have other owners. Seen live: after that clean boot `tasks.sqlite-wal` had grown
+  175 -> 774 blocks and claimed `5254931+62` again. `tools/a71-hfs-stale-extents.py` lists them (3 live, 35 of deleted
+  files). Ruled out: the HFSX signature (kept as `H+` in memory, so 8 extents per record are used).
+- `tools/a71-hfs-purge-extents.py` removes them and empties the cross-linked WAL. Tested in the VM on a volume
+  built from the phone's metadata (`build/hfs-meta-1225b`): 11 blocks, then 0 bad, 0 overlaps, 0 stale; `fsck -y` then
+  only fixes the bitmap (nothing to move), second `-n` clean. **On the phone it needs the owner's OK (not done).**
+  Do not boot iOS before it: each boot can spread the damage.
+- Journal: the package put `/.journal` in 2 extents, the kernel needs 1. Not enabled. Next: package
+  `build/journal8-files.payload` (removes it, 8 MiB instead of 16).
+- **Remote access over Wi-Fi works:** dropbear (root, key login only) starts at boot. `tools/a71-ssh.py run|shot|swipe|host`.
+  `shot` gives 540x1200 in about 1 s (USB `a71:shot` gives 180x400); use it for all screenshots. The USB port dropped
+  during this boot (Windows: descriptor request failed) while iOS kept running; `a71-ssh.py run
+  '/usr/local/bin/sweetreboot recovery'` got it to TWRP with a clean unmount.
+- New shot shows translucent grey squares inside several icons (Games, App Store, Maps, Health).
 - `tools/a71-hfs-enable-journal.py` (new) tested in the VM on a volume from `mkfs.hfsplus -J`: journal bits removed,
   then enabled by the tool; info block and header fields equal the original, fsck clean.
