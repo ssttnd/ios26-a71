@@ -1,0 +1,79 @@
+A71: a failed block release must not leave the extent referenced (HFS damage spreading).
+See the comment on sweet_release_extent().
+
+diff --git a/bsd/sweet_hfs/core/FileExtentMapping.c b/bsd/sweet_hfs/core/FileExtentMapping.c
+index 4401f14..702584f 100644
+--- a/bsd/sweet_hfs/core/FileExtentMapping.c
++++ b/bsd/sweet_hfs/core/FileExtentMapping.c
+@@ -174,6 +174,31 @@ static Boolean ExtentsAreIntegral(
+ 	u_int32_t	*blocksChecked,
+ 	Boolean		*checkedLastExtent);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 2147: free an extent whose reference the caller is about to drop.
++ *
++ * BlockDeallocate() fails when the bitmap already shows some of the blocks as free (the volume
++ * was damaged earlier, e.g. by a reset of a volume without a journal). Stopping there left the
++ * fork in the worst state: TruncateFileC() has already lowered ff_blocks, part of the extents is
++ * free in the bitmap, and the extent records still name those blocks. The next file that gets
++ * them is then cross-linked with this one, and the catalog record (size > blocks) fails every
++ * later open with EINVAL. So the damage spread with every truncated WAL and trace file.
++ *
++ * Drop the reference anyway, as HeadTruncateFile() does: at worst a few blocks stay marked as
++ * used until fsck. BlockDeallocate() has already flagged the volume inconsistent and logged it.
++ */
++static void
++sweet_release_extent(ExtendedVCB *vcb, u_int32_t startBlock, u_int32_t numBlocks)
++{
++	OSErr err = BlockDeallocate(vcb, startBlock, numBlocks, 0);
++	if (err != noErr) {
++		printf("SWEET HFS: extent %u+%u not freed (%d), reference dropped\n",
++		    startBlock, numBlocks, (int)err);
++	}
++}
++#endif
++
+ //_________________________________________________________________________________
+ //
+ //	Routine:	FindExtentRecord
+@@ -494,9 +519,13 @@ static OSErr ReleaseExtents(
+ 			break;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_release_extent(vcb, extentRecord[extentIndex].startBlock, numAllocationBlocks);
++#else
+ 		err = BlockDeallocate( vcb, extentRecord[extentIndex].startBlock, numAllocationBlocks , 0);
+ 		if ( err != noErr )
+ 			break;
++#endif
+ 					
+ 		*numReleasedAllocationBlocks += numAllocationBlocks;		//	bump FABN to beg of next extent
+ 	}
+@@ -1365,8 +1394,12 @@ OSErr TruncateFileC (
+ 			//	Compute first volume allocation block to free
+ 			startBlock = extentRecord[extentIndex].startBlock + extentRecord[extentIndex].blockCount - numBlocks;
+ 			//	Free the blocks in bitmap
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			sweet_release_extent(vcb, startBlock, numBlocks);
++#else
+ 			err = BlockDeallocate(vcb, startBlock, numBlocks, 0);
+ 			if (err != noErr) goto ErrorExit;
++#endif
+ 			//	Adjust length of this extent
+ 			extentRecord[extentIndex].blockCount -= numBlocks;
+ 			//	If extent is empty, set start block to 0
+@@ -1389,8 +1422,12 @@ OSErr TruncateFileC (
+ 	while (extentIndex < numExtentsPerRecord && extentRecord[extentIndex].blockCount != 0) {
+ 		numBlocks = extentRecord[extentIndex].blockCount;
+ 		//	Deallocate this extent
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_release_extent(vcb, extentRecord[extentIndex].startBlock, numBlocks);
++#else
+ 		err = BlockDeallocate(vcb, extentRecord[extentIndex].startBlock, numBlocks, 0);
+ 		if (err != noErr) goto ErrorExit;
++#endif
+ 		//	Update next file allocation block number
+ 		nextBlock += numBlocks;
+ 		//	Zero out start and length of this extent to delete it from record
