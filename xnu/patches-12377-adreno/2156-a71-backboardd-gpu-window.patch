@@ -1,0 +1,81 @@
+2156: give backboardd 1.75 GiB of GPU addresses instead of 768 MiB.
+
+Its owned buffers, imported IOSurfaces, guards and 64 KiB alignment filled the window: opening the App Library gave
+hundreds of refused full-screen RGBA16F textures, seen as flickering glass and missing icons. The arena grows to the
+rest of the 32-bit space (tables 4 -> 6 MiB); the extra clients move below the CP range.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 8a73de1..b3b8500 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -53,9 +53,10 @@ struct Backend {
+ } backend;
+ /* 0x70000000.. holds the kernel's CP firmware/ring/fence (A618_CP_IOVA): the
+  * 0129 windows overlapped it and every extra BoMap was refused as Busy.
+- * 0xb0000000.. is the framebuffer's present-copy range (0246), so the extra windows
+- * share 0x80000000..0xb0000000: 3 x 256 MiB or (2138) 6 x 128 MiB. */
+-enum : uint64_t {ExtraWindowStart=0x80000000,ExtraArenaBytes=0x30000000};
++ * 2156: backboardd has 0x80000000..0xf0000000. With 768 MiB it ran out of addresses in the App Library and every
++ * further glass texture was refused. The extra windows moved below the CP range, 0x40000000..0x70000000: 3 x 256 MiB
++ * or (2138) 6 x 128 MiB. 0xf0000000.. is the framebuffer's present-copy range (0246). */
++enum : uint64_t {ExtraWindowStart=0x40000000,ExtraArenaBytes=0x30000000};
+ /* 2138: names added by the boot-arg sweetmtlextra=NAME[,NAME...] (p_comm-style short names). */
+ static char extra_names_arg[160];
+ /* Processes that receive a Metal device besides backboardd. AegirPoster (the
+@@ -310,7 +311,8 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
+  if(slot) {
+   info_.va_start=ExtraWindowStart+(uint64_t)(slot-1)*backend.window_bytes;
+   info_.va_size=backend.window_bytes;
+-  if(info_.va_start<backend.info.va_start+backend.info.va_size)return false;
++  if(info_.va_start<backend.info.va_start+backend.info.va_size &&
++     backend.info.va_start<info_.va_start+info_.va_size)return false;
+  }
+  core_=new NativeAdrenoUserClient;
+  if(!core_)return false;
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoRender.cpp b/iokit/Kernel/arm/SweetNativeAdrenoRender.cpp
+index 35cfdde..d1b4767 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoRender.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoRender.cpp
+@@ -46,7 +46,7 @@ extern "C" int sweet_native_adreno_render_profile(uintptr_t mapping,NativeAdreno
+  }
+  if(core[0x084f]!=0xb || core[0x0e09]!=0xfffff000 || core[0x0e0a]!=0x1ffff)return 1;
+  *info={0x06010800,512u*1024u,0x100000,UINT64_C(0x1fffffffff000),
+-     UINT64_C(0x40000000),UINT64_C(0x30000000),14,6,0,2,NativeAdrenoDeviceClientIova,0};
++     UINT64_C(0x80000000),UINT64_C(0x70000000),14,6,0,2,NativeAdrenoDeviceClientIova,0};
+  IOLog("SWEET RENDER: A618 PERFSEL legacy selector=1 accepted\n");
+  IOLog("SWEET RENDER: A618 address modes/GMEM512K/UBWC2 programmed and read back\n");
+  return 0;
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index 064cf15..ea753ea 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -14,8 +14,8 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *
+     const NativeAdrenoRingClock *,int (*)(void *),int (*)(void *,uint32_t,uint32_t *),const NativeAdrenoAbiDeviceInfo *);
+ 
+ namespace {
+-constexpr unsigned PollBudget=100000, TableBytes=0x404000;
+-constexpr uint64_t ArenaStart=0x40000000, ArenaBytes=0x80000000;
++constexpr unsigned PollBudget=100000, TableBytes=0x604000;   /* 2156: 1536 leaf tables + 3 + 1 */
++constexpr uint64_t ArenaStart=0x40000000, ArenaBytes=0xc0000000;
+ struct BootVm {
+  NativeAdrenoMemory tables,firmware,ring,fence;
+  NativeAdrenoVm vm;
+@@ -192,15 +192,15 @@ extern "C" int sweet_native_adreno_prepare_vm(const a618_smmu_io *hardware,
+ }
+ /*
+  * 0246: kernel-owned GPU mappings for the framebuffer's GPU present copy (SweetFramebuffer.cpp), in
+- * 0xb0000000..0xc0000000 of the arena: above backboardd's window, the CP firmware/ring/fence at 0x70000000 and
+- * the three 256 MiB extra client windows from 0x80000000, so no client IOVA can collide with them. Taken under
++ * 0xf0000000..0x100000000 of the arena (2156): above the extra client windows (0x40000000..0x70000000), the CP
++ * firmware/ring/fence at 0x70000000 and backboardd's window, so no client IOVA can collide with them. Taken under
+  * the same gate as the userclient's BO maps and submissions. task != NULL: pin address..+bytes of that task
+  * (kernel_task for an IOSurface's kernel mapping); task == NULL: a physically contiguous range with its own CPU
+  * mapping (the scanout buffers in ABL's splash region). The caller unmaps only after its GPU work completed.
+  */
+ static IOLock *sweet_kernel_gate;
+ namespace {
+-constexpr uint64_t KernelWindowStart=0xb0000000,KernelWindowEnd=0xc0000000;
++constexpr uint64_t KernelWindowStart=0xf0000000,KernelWindowEnd=0x100000000;
+ struct SweetKernelMap {NativeAdrenoMemory memory;uint64_t handle=0;};
+ }
+ extern "C" void *sweet_native_adreno_kmap(void *task,uint64_t address,uint64_t physical,size_t bytes,uint64_t iova,int writable)

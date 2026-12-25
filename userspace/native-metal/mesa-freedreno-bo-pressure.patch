@@ -1,0 +1,25 @@
+Free the BO caches and retry when the kernel cannot give a buffer.
+
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index f52eb4c..ecdc301 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -142,6 +142,18 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+       return bo;
+ 
+    bo = dev->funcs->bo_new(dev, size, flags);
++   if (!bo) {
++      /*
++       * Expired BOs leave the caches only when another BO is freed, so freed textures can fill the GPU address
++       * window. Give all of them back and try once more. A cleanup with time 0 frees everything, but returns at
++       * once if the last one had time 0 too.
++       */
++      dev->bo_cache.time = 1;
++      fd_bo_cache_cleanup(&dev->bo_cache, 0);
++      dev->ring_cache.time = 1;
++      fd_bo_cache_cleanup(&dev->ring_cache, 0);
++      bo = dev->funcs->bo_new(dev, size, flags);
++   }
+    if (!bo)
+       return NULL;
+ 

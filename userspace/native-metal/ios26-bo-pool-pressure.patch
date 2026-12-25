@@ -1,0 +1,60 @@
+Empty the transport's pool of recycled buffers before refusing an allocation, and say what filled the window.
+
+diff --git a/userspace/native-metal/transport/sweet_drm.cpp b/userspace/native-metal/transport/sweet_drm.cpp
+index e63f673..3e672f1 100644
+--- a/userspace/native-metal/transport/sweet_drm.cpp
++++ b/userspace/native-metal/transport/sweet_drm.cpp
+@@ -424,6 +424,31 @@ int surface_description(uint32_t id, struct redwood_drm_surface *out, IOSurfaceR
+     }
+     CFRelease(s); return e;
+ }
++// Give the recycled buffers' addresses and memory back. Returns false when there was nothing to give.
++bool drain_pool() {
++    bool any=false;
++    while(!pool.empty()) {
++        Buffer old=std::move(pool.back());
++        pool.pop_back();pool_bytes-=old.size;
++        destroy(old);any=true;
++    }
++    return any;
++}
++uint64_t refused_allocations=0;
++int refused(uint64_t bytes,int e) {
++    if(refused_allocations++%64==0) {
++        uint64_t live=0,surfaces=0,hole=0,at=state.info.va_start;unsigned count=0;
++        for(auto &r:ranges) {if(r.first>at)hole=std::max(hole,r.first-at);at=r.first+r.second;live+=r.second;++count;}
++        if(state.info.va_start+state.info.va_size>at)hole=std::max(hole,state.info.va_start+state.info.va_size-at);
++        for(auto &b:state.buffers)if(b.kernel && b.surface)surfaces+=b.size;
++        fprintf(stderr,"SweetNativeMetal: BO of %llu KiB refused (%d), %llu so far: window %llu MiB, live %llu MiB in %u BOs "
++            "(surfaces %llu MiB), largest hole %llu KiB\n",
++            (unsigned long long)(bytes>>10),e,(unsigned long long)refused_allocations,
++            (unsigned long long)(state.info.va_size>>20),(unsigned long long)(live>>20),count,
++            (unsigned long long)(surfaces>>20),(unsigned long long)(hole>>10));
++    }
++    return e;
++}
+ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
+     unsigned index=0;
+     while(index<MaxBO && state.buffers[index].kernel) ++index;
+@@ -442,7 +467,8 @@ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
+         ++pool_misses;
+     }
+     uint64_t va=reserve(bytes);
+-    if (!va) return ENOSPC;
++    if (!va && drain_pool()) va=reserve(bytes);
++    if (!va) return refused(bytes,ENOSPC);
+     Buffer b;
+     b.size=bytes;b.flags=flags;
+     NativeAdrenoAbiBoAllocReply reply{};
+@@ -461,6 +487,11 @@ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
+         // cache policy; the CPU mapping is a lease on that same allocation.
+         NativeAdrenoAbiBoAlloc req{bytes,14,0};
+         e=call(NativeAdrenoMethodBoAlloc,&req,sizeof req,&reply,sizeof reply);
++        if((e==ENOMEM || e==ENOSPC) && drain_pool()) {
++            reply=NativeAdrenoAbiBoAllocReply{};
++            e=call(NativeAdrenoMethodBoAlloc,&req,sizeof req,&reply,sizeof reply);
++        }
++        if(e)refused(bytes,e);
+     }
+     if(!e && !reply.handle)e=EPROTO;
+     if(e) {if(b.surface)CFRelease(b.surface);return e;}

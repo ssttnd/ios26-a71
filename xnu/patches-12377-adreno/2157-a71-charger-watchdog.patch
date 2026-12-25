@@ -1,0 +1,34 @@
+2157: clear the S2MU106 charger's watchdog, so that charging goes on.
+
+diff --git a/bsd/dev/sweet_a71.c b/bsd/dev/sweet_a71.c
+index 8c23503..76270a1 100644
+--- a/bsd/dev/sweet_a71.c
++++ b/bsd/dev/sweet_a71.c
+@@ -304,6 +304,27 @@ sweet_a71_charger_watch(void)
+ {
+ 	static uint8_t last[6];
+ 	uint8_t d[6];
++	/*
++	 * 2157: the charger's own watchdog (CTRL12 0x24 = 0x1a: on, 80 s, charging off only) is armed by the boot chain.
++	 * Nothing cleared it, so about a minute into every boot STATUS1 went to 0x10 (WD_SUSPEND) and the phone ran from
++	 * its battery on the cable. Clear it at every poll as Samsung's driver does, and after a suspend switch the
++	 * charger off and on (CTRL0 1 = buck only, 3 = charge). The watchdog stays armed: it still stops a dead kernel.
++	 */
++	uint8_t wd = 0, fault = 0, mode = 0;
++	static unsigned resumed;
++	if (!sweet_a71_i2c_read(42, 43, 0x3d, 0x24, &wd, 1) && (wd & 0x10)) {
++		int err = a71_i2c_write(42, 43, 0x3d, 0x24, (uint8_t)(wd | 1));
++		if (!err && !sweet_a71_i2c_read(42, 43, 0x3d, 0x0f, &fault, 1) &&
++		    ((fault >> 4) == 1 || (fault >> 4) == 2) &&
++		    !sweet_a71_i2c_read(42, 43, 0x3d, 0x18, &mode, 1) && (mode & 0x0f) == 3) {
++			err = a71_i2c_write(42, 43, 0x3d, 0x18, (uint8_t)((mode & 0xf0) | 1));
++			const int on = a71_i2c_write(42, 43, 0x3d, 0x18, mode);
++			if (resumed++ < 20) {
++				printf("SWEET CHARGE: watchdog had stopped charging (0x0f %02x, 0x24 %02x), restarted errno=%d/%d\n",
++				    fault, wd, err, on);
++			}
++		}
++	}
+ 	if (sweet_a71_i2c_read(42, 43, 0x3d, 0x0e, d, sizeof(d)) || !memcmp(d, last, sizeof(d))) {
+ 		return;
+ 	}

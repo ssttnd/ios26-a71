@@ -65,6 +65,7 @@ jobs:
           git init -q redmi
           git -C redmi fetch -q --depth 1 https://github.com/DC28088/ios-sweet.git "$REDMI_SHA"
           git -C redmi checkout -q --detach FETCH_HEAD
+          git -C redmi apply "$GITHUB_WORKSPACE/userspace/native-metal/ios26-bo-pool-pressure.patch"
           cat >> redmi/tools/prepare-sweet-native-metal.py <<'PY'
 
           if __name__ == '__main__':
@@ -93,6 +94,8 @@ jobs:
                            os.path.join(generated, 'tools', 'mesa', 'a71-freedreno-buffer-texture.patch'))
               shutil.copy2(os.environ['A71_MESA_DISK_CACHE_PATCH'],
                            os.path.join(generated, 'tools', 'mesa', 'a71-ir3-disk-cache.patch'))
+              shutil.copy2(os.environ['A71_MESA_BO_PRESSURE_PATCH'],
+                           os.path.join(generated, 'tools', 'mesa', 'a71-freedreno-bo-pressure.patch'))
           PY
           python3 - <<'PY'
           from pathlib import Path
@@ -100,7 +103,7 @@ jobs:
           s = p.read_text()
           old = "'ir3-shift-split.patch','ir3-ssbo-subdword.patch'):"
           assert s.count(old) == 1, 'donor Mesa patch list changed'
-          s = s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch'):")
+          s = s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch','a71-freedreno-bo-pressure.patch'):")
           # The donor builds Mesa without its disk cache; mesa-ir3-disk-cache.patch needs it.
           off = "'-Dshader-cache=disabled'"
           assert s.count(off) == 1, 'donor Mesa options changed'
@@ -121,6 +124,7 @@ jobs:
           A71_MESA_DISK_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-disk-cache.patch
           A71_MESA_BUFFER_TEXTURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-buffer-texture.patch
           A71_IR3_SAMPLER_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-sampler-index.patch
+          A71_MESA_BO_PRESSURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-bo-pressure.patch
         run: |
           # Homebrew has no Intel bottle for flex any more; macOS has the same 2.6.4, and the image has ninja.
           flex --version
