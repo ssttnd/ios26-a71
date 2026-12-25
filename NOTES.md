@@ -3821,3 +3821,21 @@ only) is replaced by one build with 2147-2150. Next: pack with the arguments of 
 - **Kernel 2152 + 2153** (`0a40886`, CI `51828011039`, started, not booted): 2153 logs each of those cases as `SWEET MEMENTRY` /
   `SWEET PORT`; 2152 keeps two frames in flight in copy mode (boot argument `sweetfb_copydepth`, 1 = old way).
 - `a71:recovery` hung once during shutdown (last line `hfs: unmount initiated`), the phone had to be restarted by hand.
+- **RAM: iOS had 3 GiB of the 3.95 it can have (fixed, on the phone).** `HIGH_MEM_SIZE` was cut to 0xc0000000 on 2026-10-22
+  without a reason given. TWRP's device tree: the bank ends at 0x1fcb00000, so the Redmi's 0xfcc00000 ran 1 MiB past it. Now
+  0xfc000000 (`A71_DRAM=0xfc000000` for `build/a71-pack-kernel.py`). `build/perf/k2151-4g.img` `747091cb...4348ea`: boots,
+  254230 free pages (was 193008), no UFS errors. It did not cure the black wallpaper or the icon redrawing.
+- **Swipe profile (observed, `spindump -notarget 4 5` works on the phone):** SpringBoard's main thread was busy 77 % of a home
+  screen swipe, about half of it building and removing icon views (`-[SBFolderView updateVisibleColumnRange]` ->
+  `_addIconViewsForIcons`); iconservicesagent redrew icons with Metal on most page changes (0 when idle). The S20 port
+  found the same and has no fix. Coordinates of `sweettouch` are points (375x812).
+- **A71Island `adcaa4b` (CI `51829951845`, installed, old one kept as `/usr/local/lib/A71Island.dylib.prev`):**
+  `iconVisibilityHandling` returns 2 (keep every page's icons; Apple's own mode) for the root folder. Preference
+  `IconVisibility`, -1 = off. `build/rounds.sh`, CPU per round of 6 swipes: SpringBoard 3.6-4.2 -> 2.2 s, iconservicesagent up
+  to 4 -> 0 s. Swaps/s did not change (19-26). Both pages looked right in screenshots.
+- After SpringBoard was restarted in a black boot the wallpaper came up (one case).
+- wland's 24 % CPU is at priority 4, so it costs battery, not swipes. GPU jobs of about 210 ms appear when the screen goes on
+  or off (GPU busy, not a timeout). `CA_FORCE_TIMER` (ios-flame) does not exist in iOS 26's QuartzCore.
+- **Kernels 2152-2155** in one build: CI `51829798415` (`928b06d`), not booted yet. 2154: a shutdown that hangs resets after
+  30 s. 2155: `SWEET EXIT` lines for launchd's children (watchdogd and wifip2pd restart every 10 s). Run `51828011039` was
+  cancelled on purpose.
