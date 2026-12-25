@@ -3734,3 +3734,33 @@ on hold (state above).
 - Kernel CI `51801050795` (2147): the kernel job succeeded, only the cancelled ramdisk job makes the run red. Installing the
   tools took 43 min, the build 16 min.
 - Still costly: wland takes about 25 % of a core all the time; wifip2pd and watchdogd restart in a loop.
+
+## 2026-12-25 (night) - code compared with the Mi 9T port, kernel patches 2149 and 2150
+
+Reference: HakiOS, `Pistachio-Project/hakios-xnu-kernel-davinci` (not UniXNU), same SM7150. Read in its source and
+`docs/PORTING-NOTES.md`; the numbers marked "theirs" are from those docs and were not reproduced here.
+
+- **Showing a frame (biggest difference in the code).** Ours: one thread scales every frame 1125x2436 -> 1080x2400 on the
+  CPU, pixel by pixel through a table (`presentScaled`), 11-12 ms a frame, max 21.7 ms (observed, `copy_us`). Theirs: the
+  display controller fetches CoreAnimation's surface itself (zero-copy); before that they shared the scaling between
+  threads on the A55 cores: 3 ms instead of 9-10 (theirs).
+  -> **Patch 2149**: rows are copied in runs, shared by the caller and 3 helpers bound to cpu 2-4. Same nearest-neighbour
+  picture. `sweetfb_threads=1` = no helpers. Log: `SWEET FB: frames are scaled by 4 threads`.
+- **Zero-copy on the A71 is not a boot-argument change.** `sweetfb_direct=1` needs `sweetfb_mdp=1`; those paths use the
+  SDM845's register layout and SMMU streams (0x880/0xc80) and were never tried on this phone. Their docs warn: an
+  incompletely programmed QSEED3 gives black, scan-out surfaces must be physically contiguous, and GPU writes must wait
+  until the panel releases a buffer. First step here: read-only register probes.
+- **Disk.** Our UFS driver did not answer `DKIOCISSOLIDSTATE`, so XNU treated it as a spinning disk and held back
+  low-priority I/O for longer. Theirs: answering it cut the longest pause from 9-13 s to 1.3-1.6 s.
+  -> **Patch 2150** answers it. The effect on the A71 is not measured.
+- **Scheduler.** Theirs: two clusters, background work kept on the A55. Ours: 8 equal cores; 2148 only steers wakeups to
+  idle cores.
+- **Services.** Theirs: about 22 launchd jobs; ours: 349 processes in the current boot.
+- Not worth copying (theirs): their CPU governor (slower, off by default), dtsi display QoS tables (garbage on the panel),
+  GPU clock knobs, LLCC (no measurable change).
+- Method (theirs): one run varies by 1-2 fps, so repeat; report the total of long pauses next to the average.
+
+State: 2149 and 2150 apply to the tree with the A71 series; not compiled, not booted. The queued build `51809890971` (2148
+only) is replaced by one build with 2147-2150. Next: pack with the arguments of `fast.img`, flash, look for the
+`SWEET AMP` and `frames are scaled by` lines, compare `copy_us` and repeat `build/bench.sh` and `build/appopen.sh`; then
+`sweetamp=0` and `sweetfb_threads=1` separately.
