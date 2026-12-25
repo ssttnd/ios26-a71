@@ -1,0 +1,28 @@
+freedreno/a6xx: an attachment that is not bound does not stop the others
+
+A pass that reads its attachments in the shader patches one texture descriptor
+per attachment. With a hole in the attachment list the sysmem path returned at
+the hole, so the later descriptors stayed empty and the list was not cleared;
+the GMEM path dereferenced NULL.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -394,6 +394,9 @@
+         fd_patch_element(&batch->fb_read_patches, i);
+       int buf = patch->val;
+       struct pipe_surface *psurf = pfb->cbufs[buf];
++      if (!psurf)
++         continue;
++
+       struct pipe_resource *prsc = psurf->texture;
+       struct fd_resource *rsc = fd_resource(prsc);
+       enum pipe_format format = psurf->format;
+@@ -451,7 +454,7 @@
+ 
+       struct pipe_surface *psurf = pfb->cbufs[buf];
+       if (!psurf)
+-         return;
++         continue;
+ 
+       struct pipe_resource *prsc = psurf->texture;
+       struct fd_resource *rsc = fd_resource(prsc);

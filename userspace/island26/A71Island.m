@@ -210,26 +210,6 @@ static void IRestartStalePosterBoard(void) {
     free(list);
 }
 
-// Wallpaper. While the live poster sleeps SpringBoard shows a saved picture of it (RuntimeSnapshot-home/lock). It gets the
-// picture twice: as an image and as an ATX file written by another process (ASTC 4x4 "pre-twiddled", the memory order of
-// Apple's GPU), and stores the file. On the A71 that file has an empty astc chunk (length 0, seen in every one of them),
-// so backboardd had nothing to show and the wallpaper was black. Here SpringBoard stores the image itself, as PNG.
-// Preference WallpaperPNG (default YES).
-static IMP IOrigUpdateSnapshot;
-
-static void IInstallWallpaperFormat(void) {
-    IHook(@"PUIImageOnDiskFormat", NSSelectorFromString(@"defaultATX"), YES, ^id(id self) {
-        return ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"png"));
-    }, NULL);
-    SEL sel = NSSelectorFromString(@"updateWithImage:orImageAtURL:contentColorStatistics:metadata:error:");
-    IHook(@"PBUIURLBackedSnapshotSource", sel, NO, ^BOOL(id self, UIImage *image, NSURL *url, id stats, id metadata, void *error) {
-        const BOOL ok = ((BOOL (*)(id, SEL, id, id, id, id, void *))IOrigUpdateSnapshot)
-            (self, sel, image, image ? nil : url, stats, metadata, error);
-        ILOG("wallpaper picture: image %s, file %@, stored %d", image ? "yes" : "no", url.lastPathComponent, ok);
-        return ok;
-    }, &IOrigUpdateSnapshot);
-}
-
 __attribute__((constructor)) static void IInit(void) {
     @autoreleasepool {
         ILog = os_log_create("org.a71.island", "tweak");
@@ -259,7 +239,6 @@ __attribute__((constructor)) static void IInit(void) {
         }
         @try {
             IInstall();
-            if (!p[@"WallpaperPNG"] || [p[@"WallpaperPNG"] boolValue]) IInstallWallpaperFormat();
         } @catch (NSException *e) {
             ILOG("install: %@", e);
         }

@@ -1,0 +1,236 @@
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -969,6 +969,138 @@
+ 
+ static char sweet_nocopy_key;
+ 
++/*
++ * How a compressed texture lies in memory the CPU fills. ImageIO asks for this when it writes an
++ * ATX file with "pre-twiddled" ASTC (every saved wallpaper picture) and QuartzCore when it hands a
++ * compressed image to the window server. On Apple's GPU the bytes are in the GPU's own order; here
++ * the order is plain: the rows of blocks of a level without padding, level after level, slice after
++ * slice. That is also what the files in Apple's image hold, and what
++ * -newTextureWithBytesNoCopy:length:descriptor:deallocator: below reads.
++ */
++struct sweet_block_shape {
++	unsigned width, height, bytes;
++};
++
++static BOOL sweet_block_shape(NSUInteger format, struct sweet_block_shape *out)
++{
++	static const unsigned char astc[15][2] = {
++		{ 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 },
++		{ 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 },
++	};
++	NSUInteger index;
++
++	if (format >= 186 && format <= 200)
++		index = format - 186; /* sRGB */
++	else if (format >= 204 && format <= 218)
++		index = format - 204; /* LDR */
++	else
++		return NO;
++	if (astc[index][0] == 0)
++		return NO;
++	*out = (struct sweet_block_shape){ astc[index][0], astc[index][1], 16 };
++	return YES;
++}
++
++@interface SweetNativeMetalTextureLayout : NSObject {
++	struct sweet_block_shape _block;
++	NSUInteger _width, _height, _levels, _slices;
++}
++- (id)initWithDescriptor:(MTLTextureDescriptor *)descriptor;
++- (NSUInteger)size;
++- (NSUInteger)alignment;
++- (NSUInteger)rowBytesOfLevel:(NSUInteger)level;
++- (NSUInteger)offsetOfLevel:(NSUInteger)level slice:(NSUInteger)slice;
++@end
++
++@implementation SweetNativeMetalTextureLayout
++- (id)initWithDescriptor:(MTLTextureDescriptor *)descriptor
++{
++	self = [super init];
++	if (self == nil)
++		return nil;
++	_width = [descriptor width];
++	_height = [descriptor height];
++	_levels = [descriptor mipmapLevelCount] ? [descriptor mipmapLevelCount] : 1;
++	_slices = [descriptor arrayLength] ? [descriptor arrayLength] : 1;
++	/* only flat images: no cube, volume or multisample texture reaches the two callers */
++	if (([descriptor textureType] != MTLTextureType2D &&
++	     [descriptor textureType] != MTLTextureType2DArray) ||
++	    _width == 0 || _height == 0 || _width > 16384 || _height > 16384 || _levels > 15 ||
++	    _slices > 2048 || !sweet_block_shape([descriptor pixelFormat], &_block))
++		return nil;
++	return self;
++}
++
++- (NSUInteger)columnsOfLevel:(NSUInteger)level
++{
++	NSUInteger width = _width >> level;
++	return ((width ? width : 1) + _block.width - 1) / _block.width;
++}
++
++- (NSUInteger)rowsOfLevel:(NSUInteger)level
++{
++	NSUInteger height = _height >> level;
++	return ((height ? height : 1) + _block.height - 1) / _block.height;
++}
++
++- (NSUInteger)rowBytesOfLevel:(NSUInteger)level
++{
++	return [self columnsOfLevel:level] * _block.bytes;
++}
++
++- (NSUInteger)offsetOfLevel:(NSUInteger)level slice:(NSUInteger)slice
++{
++	NSUInteger before = 0, chain = 0;
++	for (NSUInteger i = 0; i < _levels; i++) {
++		NSUInteger bytes = [self rowBytesOfLevel:i] * [self rowsOfLevel:i];
++		if (i < level)
++			before += bytes;
++		chain += bytes;
++	}
++	return chain * slice + before;
++}
++
++- (NSUInteger)size      { return [self offsetOfLevel:0 slice:_slices]; }
++- (NSUInteger)alignment { return 16384; }
++
++/* Nothing to prepare or to finish: there is no compression metadata next to the blocks. */
++- (void)initializeTextureMemory:(void *)memory { (void)memory; }
++- (void)finalizeTextureMemory:(void *)memory   { (void)memory; }
++
++- (void)copyFromLinearBytes:(const void *)linear
++	       linearOffset:(NSUInteger)offset
++	  linearBytesPerRow:(NSUInteger)stride
++	linearBytesPerImage:(NSUInteger)image
++	    toTextureMemory:(void *)memory
++	       textureSlice:(NSUInteger)slice
++	       textureLevel:(NSUInteger)level
++	      textureRegion:(MTLRegion)region
++{
++	(void)image;
++	if (linear == NULL || memory == NULL || level >= _levels || slice >= _slices)
++		return;
++	NSUInteger x = region.origin.x / _block.width, y = region.origin.y / _block.height;
++	NSUInteger columns = (region.size.width + _block.width - 1) / _block.width;
++	NSUInteger rows = (region.size.height + _block.height - 1) / _block.height;
++	NSUInteger width = [self columnsOfLevel:level], height = [self rowsOfLevel:level];
++
++	if (x >= width || y >= height)
++		return;
++	if (columns > width - x)
++		columns = width - x;
++	if (rows > height - y)
++		rows = height - y;
++	if (stride == 0)
++		stride = columns * _block.bytes;
++	const uint8_t *from = (const uint8_t *)linear + offset;
++	uint8_t *to = (uint8_t *)memory + [self offsetOfLevel:level slice:slice] +
++		      y * width * _block.bytes + x * _block.bytes;
++	for (NSUInteger row = 0; row < rows; row++)
++		memcpy(to + row * width * _block.bytes, from + row * stride,
++		       columns * _block.bytes);
++}
++@end
++
+ @implementation SweetNativeMetalDevice
+ 
+ + (void)load
+@@ -1479,20 +1611,21 @@
+  *
+  * A texture LAYOUT answers bytes-per-row, image stride, size and alignment for a descriptor
+  * without allocating anything, so CoreAnimation can size an IOSurface before it has a texture.
+- * nil is the honest answer rather than a measured one: CA::Render::new_mtl_texture_layout hands
+- * our result straight back to its own caller, and that caller is in no other image of this cache,
+- * so whether a nil is tolerated is unknown. If the log says it is not, the next step is a small
+- * object over the arithmetic -newTextureWithDescriptor: below already does.
++ * nil is not tolerated by the callers that write: ImageIO then stores an ATX file with an empty
++ * astc chunk and reports success (every wallpaper picture saved on this phone, 2026-11-27 to
++ * 2026-12-25), and QuartzCore sends a compressed image without memory. Formats other than ASTC
++ * still get nil; nobody was seen asking for them.
+  */
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+ 			isHeapOrBufferBacked:(BOOL)backed
+-{ NATIVE_OBJECT_LOCK; 
+-	(void)descriptor;
++{
+ 	(void)backed;
+-	RW_ONCE("redwoodmetal: a texture layout was asked for and this driver has none to give; "
+-		"CoreAnimation sizes a surface with it before any texture exists, and nil is the "
+-		"answer until a boot says nil is not tolerated\n");
+-	return nil;
++	id layout = [[SweetNativeMetalTextureLayout alloc] initWithDescriptor:descriptor];
++
++	if (layout == nil)
++		RW_ONCE("redwoodmetal: a texture layout was asked for that is not a flat ASTC "
++			"image, and this driver has none to give\n");
++	return layout;
+ }
+ 
+ /*
+@@ -1529,25 +1662,47 @@
+  * is a line in the log -- mediaserverd died 43 times on the one above this before it was
+  * answered at all.
+  *
+- * nil and not a texture, because the contract has no call for it. rwa_texture_from_surface takes
+- * an IOSurface, which the kernel hands over as a buffer (kRedwoodSurface); a bare pointer into
+- * the caller's address space is a different import, and a texture made by copying instead would
+- * be wrong in a way nothing would report: the caller writes to its own pages and expects the
+- * texture to change.
++ * The kernel has no import for a bare pointer, so the texture is a copy. That is right for the one
++ * user this has: QuartzCore maps a compressed image it received from another process read-only and
++ * never writes to it again. Compressed formats are the only ones laid out here (see
++ * SweetNativeMetalTextureLayout); for any other format the caller may well expect its later writes
++ * to show, so that stays nil.
+  */
+ - (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+ 		     descriptor:(MTLTextureDescriptor *)descriptor
+ 		    deallocator:(void (^)(void *, NSUInteger))deallocator
+-{ NATIVE_OBJECT_LOCK; 
+-	(void)bytes;
+-	(void)length;
+-	(void)descriptor;
+-	(void)deallocator;
+-	RW_ONCE("redwoodmetal: a texture over the caller's own memory was asked for, and the "
+-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
+-		"instead would be worse than nil: the caller writes to its pages and expects the "
+-		"texture to follow\n");
+-	return nil;
++{ NATIVE_OBJECT_LOCK;
++	SweetNativeMetalTextureLayout *layout =
++		[[SweetNativeMetalTextureLayout alloc] initWithDescriptor:descriptor];
++
++	if (bytes == NULL || layout == nil || [layout size] > length) {
++		RW_ONCE("redwoodmetal: a texture over the caller's own memory was asked for that "
++			"is not a flat ASTC image of that size\n");
++		return nil;
++	}
++	id texture = [self newTextureWithDescriptor:descriptor];
++	if (texture == nil)
++		return nil;
++	NSUInteger levels = [descriptor mipmapLevelCount] ? [descriptor mipmapLevelCount] : 1;
++	NSUInteger slices = [descriptor arrayLength] ? [descriptor arrayLength] : 1;
++	for (NSUInteger slice = 0; slice < slices; slice++) {
++		for (NSUInteger level = 0; level < levels; level++) {
++			NSUInteger width = [descriptor width] >> level;
++			NSUInteger height = [descriptor height] >> level;
++			MTLRegion region = MTLRegionMake3D(0, 0, 0, width ? width : 1,
++							   height ? height : 1, 1);
++			[texture replaceRegion:region
++				   mipmapLevel:level
++					 slice:slice
++				     withBytes:(const uint8_t *)bytes +
++					       [layout offsetOfLevel:level slice:slice]
++				   bytesPerRow:[layout rowBytesOfLevel:level]
++				 bytesPerImage:0];
++		}
++	}
++	if (deallocator)
++		deallocator(bytes, length);
++	return texture;
+ }
+ 
+ - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor

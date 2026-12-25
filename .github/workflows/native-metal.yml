@@ -86,6 +86,7 @@ jobs:
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_WHOLE_TEXTURE_VIEW_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DEPTH_STENCIL_ONLY_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DONTCARE_PATCH']], check=True)
+              subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_TEXTURE_LAYOUT_PATCH']], check=True)
               # Mesa patch: prepare_mesa applies everything listed from tools/mesa.
               import shutil
               shutil.copy2(os.environ['A71_IR3_SAMPLER_PATCH'],
@@ -96,6 +97,8 @@ jobs:
                            os.path.join(generated, 'tools', 'mesa', 'a71-ir3-disk-cache.patch'))
               shutil.copy2(os.environ['A71_MESA_BO_PRESSURE_PATCH'],
                            os.path.join(generated, 'tools', 'mesa', 'a71-freedreno-bo-pressure.patch'))
+              shutil.copy2(os.environ['A71_MESA_FB_READ_PATCH'],
+                           os.path.join(generated, 'tools', 'mesa', 'a71-freedreno-fb-read-null.patch'))
           PY
           python3 - <<'PY'
           from pathlib import Path
@@ -103,7 +106,7 @@ jobs:
           s = p.read_text()
           old = "'ir3-shift-split.patch','ir3-ssbo-subdword.patch'):"
           assert s.count(old) == 1, 'donor Mesa patch list changed'
-          s = s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch','a71-freedreno-bo-pressure.patch'):")
+          s = s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch','a71-freedreno-bo-pressure.patch','a71-freedreno-fb-read-null.patch'):")
           # The donor builds Mesa without its disk cache; mesa-ir3-disk-cache.patch needs it.
           off = "'-Dshader-cache=disabled'"
           assert s.count(off) == 1, 'donor Mesa options changed'
@@ -121,10 +124,12 @@ jobs:
           A71_WHOLE_TEXTURE_VIEW_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-whole-texture-view.patch
           A71_DEPTH_STENCIL_ONLY_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-depth-stencil-only.patch
           A71_DONTCARE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-dontcare-clear.patch
+          A71_TEXTURE_LAYOUT_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-texture-layout.patch
           A71_MESA_DISK_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-disk-cache.patch
           A71_MESA_BUFFER_TEXTURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-buffer-texture.patch
           A71_IR3_SAMPLER_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-sampler-index.patch
           A71_MESA_BO_PRESSURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-bo-pressure.patch
+          A71_MESA_FB_READ_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-fb-read-null.patch
         run: |
           # Homebrew has no Intel bottle for flex any more; macOS has the same 2.6.4, and the image has ninja.
           flex --version
