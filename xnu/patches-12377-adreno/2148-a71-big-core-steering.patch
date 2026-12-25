@@ -1,0 +1,59 @@
+A71: the scheduler prefers the two Cortex-A76 cores for user interface threads.
+See the comment on sweet_amp_start().
+
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -309,6 +309,44 @@
+ 	(void)dark;
+ }
+ 
++/*
++ * 2148: tell the scheduler which cores are fast. The ADT gives XNU one homogeneous cluster, so the main
++ * threads of SpringBoard and of the apps landed on a Cortex-A55 as often as not while background work sat on
++ * an A76. Bergamota's steering (0191, sched_prim.c: an idle core of the right class first) was in this kernel
++ * but only the Poco F1's sweet_cpufreq.c turned it on, with that phone's split (4+4). SM7150 is 6+2.
++ * sweetamp=0 leaves it off, sweetamp_prio=N is the lowest base priority that wants an A76 (default 31).
++ */
++extern "C" void sweet_amp_enable(uint64_t big, uint64_t little, int pri);
++
++static void
++sweet_amp_start(const ml_topology_info_t *topology)
++{
++	int on = 1, pri = 31;
++	uint64_t big = 0, little = 0;
++
++	PE_parse_boot_argn("sweetamp", &on, sizeof(on));
++	PE_parse_boot_argn("sweetamp_prio", &pri, sizeof(pri));
++	if (!on || (!sweet_board_is("xiaomi,sweet") && !sweet_board_is("samsung,a71"))) {
++		IOLog("SWEET AMP: steering off\n");
++		return;
++	}
++	for (unsigned i = 0; i < topology->num_cpus && i < 8; i++) {
++		/* MPIDR Aff1 0-5: Cortex-A55, 6-7: Cortex-A76 */
++		if (topology->cpus[i].phys_id >= 0x600u) {
++			big |= 1ULL << topology->cpus[i].cpu_id;
++		} else {
++			little |= 1ULL << topology->cpus[i].cpu_id;
++		}
++	}
++	if (big == 0 || little == 0) {
++		IOLog("SWEET AMP: only one core class (big 0x%llx little 0x%llx), steering off\n", big, little);
++		return;
++	}
++	sweet_amp_enable(big, little, pri);
++	IOLog("SWEET AMP: steering on: A76 mask 0x%llx, A55 mask 0x%llx, base_pri >= %d takes an A76 first\n",
++	    big, little, pri);
++}
++
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+ void
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -364,6 +402,7 @@
+ 	PE_parse_boot_argn("sweetdelayspin", &spin_ns, sizeof(spin_ns));
+ 	IOLog("SWEET CPU: delays below %u ns spin (cpu_idle_latency)\n", spin_ns);
+ 	sweet_cpufreq_start(topology);
++	sweet_amp_start(topology);
+ 	thread_terminate(current_thread());
+ }
+ 
