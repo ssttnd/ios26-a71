@@ -3675,3 +3675,14 @@ on hold (state above).
   replugging did not help, and Wi-Fi did not come up. iOS itself still runs (owner). Cause unknown; the boot before
   (no journal) also lost USB but had Wi-Fi. Next: TWRP by keys, read the persistent log ring before booting iOS again.
 - Kernel CI `51797100667` hung in the tool install step and was cancelled; rerun `51801050795` (`57f2cec`, 2147).
+- **Journal proven by a hard reset:** owner restarted the phone by keys; next boot `jnl: replay_journal ... journal replay
+  done`, 14 orphaned files removed, mounted journaled, 0 HFSINC. USB and Wi-Fi both came back, so the journal does not
+  break Wi-Fi as such; the loss in the previous boot stays unexplained (its log ring was overwritten by this boot).
+- Research agent (2026-12-25), ideas to test, none tried here yet; its commit links are listed for checking:
+  1. `/var/local/sweet-native-env` has `FD_MESA_DEBUG=sysmem` (confirmed over SSH). The Mi 9T port (same SM7150 + A618,
+     `Pistachio-Project/hakios-xnu-kernel-davinci`) renders in GMEM. A/B test without it; artifacts possible.
+  2. Metal specialization cache (their `d0981b36`, `e87468d0`); zero-copy scanout only after checking MDP/SMMU.
+  3. Wallpaper: K90 port found ATX snapshots rejected by backboardd, used PNG. Add backboardd to `sweetdtlog` first.
+  4. Bluetooth: their `bt_hci.h` has reply lengths for all Broadcom vendor commands.
+  5. fsck: the 32-bit cut is in `CopyDiskBlocks` / `WriteBufferToDisk` (`SRepair.c`), same in current Apple and Debian
+     sources; fix = cast to uint64_t before the shift, build our own.
