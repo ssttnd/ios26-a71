@@ -3791,3 +3791,23 @@ only) is replaced by one build with 2147-2150. Next: pack with the arguments of 
   and the MapKit snapshot service were refused. To test with Weather.
 - Current boot, late: backboardd was refused large RGBA16Float textures ("the GPU driver would not allocate a 1024x2240x1"),
   38 times, pool 759 MiB of its 768 MiB window. Not investigated.
+- **Handoff 2026-12-25, wallpaper (observed):** with `sweetdtlog=backboardd` the first SpringBoard commit gives `SpringBoard (218) :
+  CompressedImage port is MACH_PORT_NULL!` and `serialization error from context fe4c1bcc`; `cainfo` marks that context
+  `(decode-error)`. Three black boots out of three checked have the mark; no good boot has been checked yet. QuartzCore
+  makes the port with `mach_make_memory_entry_64(READ | VM_COPY | USE_DATA_ADDR)` (0x183fa9020) and ignores the error.
+  Guess: `vm_map_copyin` refuses it (one candidate is a physically contiguous object). **Kernel 2151** (`4afff70`, CI
+  `51815246381`, running) only logs the reason: look for `SWEET MEMENTRY` / `SWEET COPYIN`, then fix that.
+- **Kernel 2147-2150 is on the phone:** CI `51811630303`, `build/perf/k2150.img` `68ef764b...c3f3d0`, readback OK, boots.
+  Both log lines are there (steering on, 4 scaling threads). Frame copy 11-12 -> 2.0-2.4 ms. Swipe script: 653 -> 701 and
+  746 frames, latency 11.2 / 11.6 ms (before 10.6), max 173 ms. Settings: 6.15 s of CPU (before 5.9): no gain. The A/B
+  with `sweetamp=0` and `sweetfb_threads=1` was not done.
+- **Next for speed (guess, from the code and counters):** 23-28 swaps/s; 566 of 1824 SwapWait calls gave up after 25 ms. In
+  copy mode `swapWaitInner` answers "done" for swap N only when N was copied, so CoreAnimation, GPU and copy run one after
+  another. Idea for 2152: also answer when N is the newest swap and the one before it was copied (one frame waiting, one
+  being drawn; backboardd has 3 surfaces), behind a boot argument. Watch for black or half-drawn frames (see 2011).
+  Also: wland took 24 % CPU while idle and watchdogd restarts in a loop (26 times in one boot).
+- Kernel images are packed with `build/a71-pack-kernel.py` (`A71_KERNEL=path`); pass `sweetrtcoff=1798212185`, or the clock is
+  16 days behind.
+- Galaxy S20 port (`jesvi-eulah/Jesvi-iOS`, `docs/devices/x1slte/display.md`; ideas): raise SpringBoard's 20-30 fps animation
+  caps, faster touch scan, fewer rendered pixels (750x1624). The repository's last commit is 27 November, so the new
+  "Fixed FPS" video's change may not be in it.
