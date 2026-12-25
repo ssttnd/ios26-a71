@@ -79,6 +79,10 @@ From TWRP. `SWEET HFSINC` lines in the USB log mean the volume is damaged: repai
 3. Push `build/fsck-arm64/fsck-arm64.tgz` to `/tmp`, unpack, and use a loop device limited to the volume:
    `losetup -S 25769803776 /dev/block/loop1 /dev/block/sda32`. **Never run fsck on sda32 itself.** Run `-f -n` first;
    `-f -y` needs the owner's OK. Run `-f -n` again, then `losetup -d /dev/block/loop1`.
+   **`-y` of this fsck (540.1-Linux) damages the volume when `-n` reports `Overlapped extent allocation`:** it moves
+   the overlapping files, but cuts the byte offsets of the block copy to 32 bits, so the data lands in the first
+   4 GiB (dyld cache) and the moved files get stale blocks; its own recheck does not see it. Do not run `-y` on such
+   a volume without step 2 before it and `a71-hfs-redo-fsck-copies.py` after it, before iOS mounts the volume.
 4. `a71-hfs-diffmap.py ADB_EXE build/ios26-root-a71-23G90.img`: system files must still match the image. If not,
    `a71-hfs-restore-extents.py`.
 
@@ -147,6 +151,10 @@ Confirm `SWEET FB: swap` shows a 1080×2340 source and destination before assess
 
 ## CI (GitHub Actions, repo ssttnd/ios26-a71, branch `codex/a71-settings`)
 
+- **Do not build the kernel for every small change (owner's rule, 2026-12-25).** A kernel build is long. Collect small
+  kernel changes as patches, check that the series applies, and dispatch one build for the batch. Before that, test
+  whatever does not need a new kernel: boot arguments (repack the image), packages, Metal-only builds, the VM. Build at
+  once only for a fix that blocks work or protects data, or when the next step cannot go on without it.
 - Kernel: workflow `xnu26.yml`, dispatch with input `adreno=true`. Patches are every
   `xnu/patches-12377-adreno/*.patch` in name order, applied after the donor 2000-2011 series. Artifact
   `xnu26-kernel` (`kernel.development.sweet` + `SHA256SUMS`; check the hash). ~20 min.

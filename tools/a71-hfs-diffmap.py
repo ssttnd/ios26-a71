@@ -8,18 +8,22 @@ chunks to the files of IMAGE whose extents touch them. Files are listed with the
 blocks inside their own extents (compared block by block for the chunks that differ).
 """
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import os
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hfsread
 
 TGT = '/dev/block/by-name/userdata'
 NW = 0x08000000 if os.name == 'nt' else 0
+WORKERS = 4
 
 
 def load(name):
@@ -28,6 +32,60 @@ def load(name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def image_hash(image, i, chunk):
+    with open(image, 'rb') as f:
+        f.seek(i * chunk)
+        return hashlib.sha256(f.read(chunk)).hexdigest()
+
+
+def adb_run(adb, *args):
+    try:
+        return subprocess.run([adb, *args], capture_output=True, text=True, timeout=30, creationflags=NW).stdout
+    except subprocess.TimeoutExpired:
+        return ''
+
+
+def phone_hashes(adb, n, chunk):
+    script = '\n'.join([
+        'rm -f /tmp/a71-hash.*.out',
+        f'for w in {" ".join(map(str, range(WORKERS)))}; do (',
+        f'  i=$w; while [ $i -lt {n} ]; do',
+        f'    echo "$i $(dd if={TGT} bs={chunk} skip=$i count=1 2>/dev/null | sha256sum)"; i=$((i+{WORKERS}))',
+        '  done > /tmp/a71-hash.$w.out ) & done; wait', ''])
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, 'hash.sh')
+        with open(path, 'w', newline='\n') as f:
+            f.write(script)
+        if subprocess.run([adb, 'push', path, '/tmp/a71-hash.sh'], capture_output=True, creationflags=NW).returncode:
+            sys.exit('adb push failed')
+    adb_run(adb, 'shell', 'setsid sh /tmp/a71-hash.sh </dev/null >/dev/null 2>&1 &')
+    last, still = -1, time.time()
+    while True:
+        time.sleep(5)
+        if adb_run(adb, 'get-state').strip() != 'recovery':
+            adb_run(adb, 'reconnect', 'offline')
+            count = last
+        else:
+            count = int((adb_run(adb, 'shell', 'cat /tmp/a71-hash.*.out | wc -l').split() or ['-1'])[0])
+        if count != last:
+            print(f'phone: {count} of {n}', flush=True)
+            last, still = count, time.time()
+        if count >= n:
+            break
+        if time.time() - still > 180:
+            sys.exit(f'no progress on the phone for 3 minutes ({count} of {n})')
+    out = {}
+    for w in range(WORKERS):
+        for line in adb_run(adb, 'shell', f'cat /tmp/a71-hash.{w}.out').splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and len(parts[1]) == 64:
+                out[int(parts[0])] = parts[1]
+    adb_run(adb, 'shell', 'rm -f /tmp/a71-hash.*')
+    if len(out) != n:
+        sys.exit(f'read back {len(out)} of {n} chunk hashes')
+    return out
 
 
 def file_extents(v):
@@ -88,22 +146,14 @@ def main():
         first = open(a.chunks_from, encoding='utf-8').readline().split()
         report(v, a, chunk, [int(x) for x in first[1:]])
         return
-    cmd = (f'i=0; while [ $i -lt {n} ]; do echo "$i $(dd if={TGT} bs={chunk} skip=$i count=1 2>/dev/null | sha256sum)"; '
-           f'i=$((i+1)); done')
-    phone = {}
-    proc = subprocess.Popen([a.adb, 'shell', cmd], stdout=subprocess.PIPE, text=True, creationflags=NW)
-    for line in proc.stdout:
-        parts = line.split()
-        if len(parts) >= 2:
-            phone[int(parts[0])] = parts[1]
-    proc.wait()
-    if len(phone) != n:
-        sys.exit(f'phone returned {len(phone)} of {n} chunk hashes')
-    diff = []
-    with open(a.image, 'rb') as f:
-        for i in range(n):
-            if hashlib.sha256(f.read(chunk)).hexdigest() != phone[i]:
-                diff.append(i)
+    # Both sides at once. The phone hashes in the background into /tmp, so a dropped adb link
+    # (TWRP goes "offline" now and then) costs nothing: reconnect and read the files again.
+    with concurrent.futures.ThreadPoolExecutor(WORKERS + 1) as pool:
+        remote = pool.submit(phone_hashes, a.adb, n, chunk)
+        local = pool.map(lambda i: image_hash(a.image, i, chunk), range(n))
+        mine = list(local)
+        phone = remote.result()
+    diff = [i for i in range(n) if mine[i] != phone[i]]
     print(f'{len(diff)} chunks differ', flush=True)
     report(v, a, chunk, diff)
 

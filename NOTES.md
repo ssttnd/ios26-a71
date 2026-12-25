@@ -3637,5 +3637,16 @@ on hold (state above).
 - Metadata backup before the repair: `build/hfs-meta-1225/` (375 MB, 14 extents, hashes match the phone).
 - Owner approved the repair and the journal. `fsck.hfsplus -f -y` on the size-limited loop: repaired, exit 0; a
   second `-n` is clean (`build/fsck-y-1225.txt`). Rescan: 0 bad, 0 overlapping; header `0x80000100`.
+- **That `fsck -y` damaged system files (measured, not yet repaired on the phone).** `a71-hfs-diffmap.py` +
+  `a71-hfs-filecmp.py` after it: 206 of 211 candidate system files match, dyld cache subfiles `.21 .29 .31
+  .35.dyldlinkedit .64` differ (reference image checked against the IPSW copy). Cause: fsck moved 17 runs (1368 blocks)
+  of the overlapping files, and each copy went from `old mod 2^20` to `new mod 2^20` blocks (byte offsets cut to
+  32 bits), e.g. 4923801 -> 4642257 +24 was done as 729497 -> 447953 +24. The 17 runs explain every wrong page.
+  The moved `/private/var` files (WALs, tracev3) hold stale blocks; their data is still at the old blocks.
+- So the 7 dyld cache subfiles "damaged" on 2026-11-27 were very likely the same bug after that day's `-y` (5 of the 7
+  are the same files), and the 68 files moved then probably never got their data back (guess, not checkable now).
+- Fix ready, dry run OK, **needs the owner's OK**: `tools/a71-hfs-redo-fsck-copies.py ADB IMAGE
+  build/dsc-1225/moves.json build/dsc-1225/before --write` (30 ranges, 2712 blocks, originals saved in that folder).
+  Must run before iOS mounts the volume again. Then recheck with filecmp and `fsck -n`, then the journal.
 - `tools/a71-hfs-enable-journal.py` (new) tested in the VM on a volume from `mkfs.hfsplus -J`: journal bits removed,
   then enabled by the tool; info block and header fields equal the original, fsck clean.
