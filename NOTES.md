@@ -3698,3 +3698,39 @@ on hold (state above).
   real makefiles, `tools/ci/stamp.py`, `tools/ci/limit.py`. Homebrew's API lists no Intel bottles for bash, gum and cmake;
   most likely that is why the tool step "hung" in `51797100667` and is slow in `51801050795` (guess, no step log yet).
   Next: when `51801050795` ends, one test build; its kernel hash must equal that run's kernel (same kernel sources).
+
+## 2026-12-25 (evening) - speed: compared with the Mi 9T port, widgets fixed
+
+- **Widgets fixed.** The LaunchServices database held almost none of the app extensions (guess: made on the first boot
+  and never rebuilt). `build/ls-rebuild.payload` moved both csstore files aside (same folder, `a71-old-*.bak`). After the
+  boot lsd made new ones: all 7 widgets of the query log are found (`LS=1`, before -10814), about 30 widget processes ran,
+  Weather and News draw their own content ("Weather Unavailable", "No Stories") instead of white squares. The
+  ExtensionFoundation query still gives 0. Intents extensions (MobileTimerIntents, WeatherIntents...) abort, same stack.
+- **Wallpaper: the earlier guess is wrong.** In that boot the home snapshot succeeded (06:26:21) and both screens stayed
+  black. Difference to the good boot before: Mercury drew surfaces 10, 11, 12, but backboardd never logged
+  `XRGALPHA IOSurface N` (it does when the wallpaper shows). So the frames are lost between Mercury's present and the
+  compositor. Not solved.
+- Reference: `Pistachio-Project/hakios-xnu-kernel-davinci` (Mi 9T, same SM7150 + Adreno 618, docs in
+  `research/davinci-src/`, GPL: ideas only). Their docs give about 57 fps, output at 60 Hz, memory vote 16383, touch boost,
+  background work kept on the A55 cores (`amp_lesser`), far fewer launchd jobs, disk caches for pipelines.
+- **What held us back (observed in our boot arguments and logs):** `sweetfb_hz=30` (`flushticks=2`, every second refresh;
+  left from a diagnostic image of 11-20), `sweetddr=0` (no memory bandwidth vote, never tried on the A71), `sweetdtlog=` with 7
+  processes (165,000 SpringBoard lines on the console in one boot), and the scheduler sees 8 equal cores.
+- **Now on the phone:** `build/perf/fast.img` `160a8f70...bd85b64` (kernel 2146 unchanged, `sweetfb_hz=60 sweetddr=1`,
+  no `sweetdtlog`), made by `build/a71-perf-pack.py`; Metal CI `51807591489` (`a24c2a2`: DontCare starts at zero, ir3 disk
+  cache really built in; run `51806212371` had it compiled out, `-Dshader-cache=disabled` in the donor script).
+  Boot: `SWEET DDR: ... MC0 0, SH0 0, ACV 0`, `flushticks=1`, `shader cache /var/tmp/sweet-mesa-cache/501: on`, 202 files
+  after a minute. Rollback: `a71-ios26-2146-cache-reset.img` and `build/2144-metal-depth-only.payload`.
+- Measured, same swipe script (7 rounds): frames 536-563 -> 653, average latency 10.6 ms (before 11.0-11.5). First run
+  after the start: 16.7 ms, max 257 (before 17.9, max 494; not the same conditions, that one followed a backboardd restart,
+  this one a full boot). First opening of Settings: 9.6 -> 5.9 s of CPU time, but the 9.6 s had its os_log on the
+  console. All changes went in together, so the share of each is unknown. The earlier GMEM/sysmem comparison ran under the
+  30 Hz limit and says nothing about speed: repeat it.
+- Grey squares in the Games, App Store, Maps and Health icons are still there (old renders in the icon cache are possible).
+- **Kernel 2148** (`386919e`, CI `51809890971`, running): turns on Bergamota's idle-core steering for the A71 (it was
+  compiled in, but only the Poco F1's driver enabled it): user threads with base priority >= 31 take an idle A76 (cpu 6-7)
+  first, the rest an A55. `sweetamp=0` = off for an A/B test. Contains 2147 (HFS). Untested. Next: pack with the arguments
+  of `fast.img`, flash, look for `SWEET AMP: steering on: A76 mask 0xc0`, repeat `build/bench.sh` and `build/appopen.sh`.
+- Kernel CI `51801050795` (2147): the kernel job succeeded, only the cancelled ramdisk job makes the run red. Installing the
+  tools took 43 min, the build 16 min.
+- Still costly: wland takes about 25 % of a core all the time; wifip2pd and watchdogd restart in a loop.
