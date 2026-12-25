@@ -1,0 +1,89 @@
+2151: say why the kernel refused a copy-on-write memory entry
+
+SpringBoard's first commit carries a compressed image whose memory entry port is null; backboardd logs "CompressedImage
+port is MACH_PORT_NULL!" and "serialization error from context", drops the rest of that commit, and the lock screen stays
+black. QuartzCore makes the port with mach_make_memory_entry_64(READ | MAP_MEM_VM_COPY | MAP_MEM_USE_DATA_ADDR) and does
+not print the error. These lines print it with the map entry and the object behind it. No change in behaviour.
+
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index f540f13..4990d3e 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -11648,12 +11648,30 @@ vm_map_copyin_internal_for_entry(
+ 		/* based object. We can piggy-back off of   */
+ 		/* the was wired boolean to set-up the      */
+ 		/* proper handling */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		printf("SWEET COPYIN: %d refused 0x%x (contiguous): entry 0x%llx-0x%llx prot 0x%x max 0x%x wired %d object %p contig %d "
++		    "purgable %d strategy %d internal %d alive %d size 0x%llx offset 0x%llx\n",
++		    proc_selfpid(), KERN_PROTECTION_FAILURE, (uint64_t)src_entry->vme_start, (uint64_t)src_entry->vme_end,
++		    src_entry->protection, src_entry->max_protection, (int)src_entry->wired_count, src_object,
++		    src_object ? src_object->phys_contiguous : 0, src_object ? src_object->purgable : 0,
++		    src_object ? (int)src_object->copy_strategy : 0, src_object ? src_object->internal : 0,
++		    src_object ? src_object->alive : 0, src_object ? (uint64_t)src_object->vo_size : 0ULL, (uint64_t)src_offset);
++#endif
+ 		RETURN(KERN_PROTECTION_FAILURE);
+ 	}
+ 
+ 	/* Verify that the region can be read. */
+ 	if (((src_entry->protection & VM_PROT_READ) == VM_PROT_NONE && !use_maxprot) ||
+ 	    (src_entry->max_protection & VM_PROT_READ) == 0) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		printf("SWEET COPYIN: %d refused 0x%x (protection): entry 0x%llx-0x%llx prot 0x%x max 0x%x wired %d object %p contig %d "
++		    "purgable %d strategy %d internal %d alive %d size 0x%llx offset 0x%llx\n",
++		    proc_selfpid(), KERN_PROTECTION_FAILURE, (uint64_t)src_entry->vme_start, (uint64_t)src_entry->vme_end,
++		    src_entry->protection, src_entry->max_protection, (int)src_entry->wired_count, src_object,
++		    src_object ? src_object->phys_contiguous : 0, src_object ? src_object->purgable : 0,
++		    src_object ? (int)src_object->copy_strategy : 0, src_object ? src_object->internal : 0,
++		    src_object ? src_object->alive : 0, src_object ? (uint64_t)src_object->vo_size : 0ULL, (uint64_t)src_offset);
++#endif
+ 		RETURN(KERN_PROTECTION_FAILURE);
+ 	}
+ 
+@@ -11798,6 +11816,17 @@ vm_map_copyin_internal_for_entry(
+ 		new_entry->needs_copy = new_entry_needs_copy;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (result != KERN_SUCCESS) {
++		printf("SWEET COPYIN: %d refused 0x%x (object copy): entry 0x%llx-0x%llx prot 0x%x max 0x%x wired %d object %p contig %d "
++		    "purgable %d strategy %d internal %d alive %d size 0x%llx offset 0x%llx\n",
++		    proc_selfpid(), result, (uint64_t)new_entry->vme_start, (uint64_t)new_entry->vme_end,
++		    new_entry->protection, new_entry->max_protection, (int)new_entry->wired_count, src_object,
++		    src_object ? src_object->phys_contiguous : 0, src_object ? src_object->purgable : 0,
++		    src_object ? (int)src_object->copy_strategy : 0, src_object ? src_object->internal : 0,
++		    src_object ? src_object->alive : 0, src_object ? (uint64_t)src_object->vo_size : 0ULL, (uint64_t)src_offset);
++	}
++#endif
+ 	if (result == KERN_SUCCESS &&
+ 	    ((preserve_purgeable && src_object->purgable != VM_PURGABLE_DENY) ||
+ 	    new_entry->used_for_jit)) {
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index a92c3c0..ab89f87 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -481,6 +481,11 @@ mach_make_memory_entry_named_create(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int proc_selfpid(void);
++extern char *proc_name_address(void *p);
++#endif
++
+ static kern_return_t
+ mach_make_memory_entry_copy(
+ 	vm_map_t                      target_map,
+@@ -551,6 +556,12 @@ mach_make_memory_entry_copy(
+ 	    copyin_flags,
+ 	    &copy);
+ 	if (kr != KERN_SUCCESS) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/* sweet: CoreAnimation sends compressed images this way and drops the whole commit when the port is null */
++		printf("SWEET MEMENTRY: %d[%s] copy of 0x%llx size 0x%llx perm 0x%x refused 0x%x\n",
++		    proc_selfpid(), (get_bsdtask_info(current_task()) ? proc_name_address(get_bsdtask_info(current_task())) : "?"),
++		    (uint64_t)map_start, (uint64_t)map_size, permission, kr);
++#endif
+ 		return mach_make_memory_entry_cleanup(kr, target_map,
+ 		           size_u, offset_u, permission, user_entry, object_handle);
+ 	}
