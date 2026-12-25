@@ -3689,4 +3689,7 @@ on hold (state above).
 - Wallpaper in that boot (owner): absent after the restart, appeared later. `build/shot-1225-home.png` shows it. The log
   (from line 314748) has early poster snapshot failures (`no content` x6, `mid-update` x7) and one home snapshot
   `completed SUCCESSFULLY in 3.465298 seconds`. Guess: the home wallpaper shows only once such a snapshot succeeds,
-  so look at why the early attempts fail and are not repeated soon.
+  so look at why the early attempts fail.
+  Timeline (phone clock): MercuryPosterExtension exec 06:48:32 and again 06:48:41, failures 06:48:35-06:48:46, home
+  snapshot started about 06:48:57 and succeeded 06:49:00; the lock one never succeeded in this log. When exactly the
+  wallpaper became visible was not observed (screenshot 06:53), so the link to the snapshot is unproven.
