@@ -3667,3 +3667,11 @@ on hold (state above).
 - New shot shows translucent grey squares inside several icons (Games, App Store, Maps, Health).
 - `tools/a71-hfs-enable-journal.py` (new) tested in the VM on a volume from `mkfs.hfsplus -J`: journal bits removed,
   then enabled by the tool; info block and header fields equal the original, fsck clean.
+- Owner approved the purge. On the phone: 11 blocks VERIFY OK (originals `build/hfs-purge-1225/`), `fsck -y` fixed only the
+  bitmap, second `-n` clean; 0 bad, 0 overlaps, 0 stale records, 211/211 system files SAME.
+- **Journal enabled** (`/.journal` 8 MiB in one extent, originals `build/hfs-journal-20261225-194525/`). Next boot, kernel
+  2146: `hfs: Initializing the journal`, `/dev/ufsroot0 on / (hfs, local, journaled, noatime)`, 0 HFSINC, 0 UFS errors.
+- In that same boot the USB port died again (log ends at line 314747, right after wland's `rmtfs: read modemst1.img`),
+  replugging did not help, and Wi-Fi did not come up. iOS itself still runs (owner). Cause unknown; the boot before
+  (no journal) also lost USB but had Wi-Fi. Next: TWRP by keys, read the persistent log ring before booting iOS again.
+- Kernel CI `51797100667` hung in the tool install step and was cancelled; rerun `51801050795` (`57f2cec`, 2147).
