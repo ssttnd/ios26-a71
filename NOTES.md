@@ -3774,3 +3774,20 @@ only) is replaced by one build with 2147-2150. Next: pack with the arguments of 
   - Theirs: App Store apps install but are killed at launch (encrypted, no FairPlay). Their sign-in and purchases rest on a
     macOS VM answering for the phone and on stubbed FairPlay checks. Not taken over, same decision as on 11-24; only
     the installation fix is.
+- **Wallpaper, good boot (`build/boot-l.txt`) against bad boot (`boot-m.txt`), observed:** the same up to the last step. In
+  both, Mercury's first frame takes 11-14 s of encoding, the lock screen goes dark meanwhile, then SpringBoard logs
+  `scene content state changed: ready`. Good: backboardd samples Mercury's surface at once (`XRGALPHA IOSurface 28`), then
+  31 and 32. Bad: Mercury draws 6, 10, 11, 12 and backboardd logs none of them; the current boot has no such line either and
+  the lock screen is black. So the poster is drawn and "ready", but its layer never reaches the compositor. Cause unknown.
+- Screen going dark right after boot (owner): the lock screen's idle timer is 12 + 6 s and starts when SpringBoard asks for the
+  backlight, but the first switch-on takes 10-13 s. Bad boot: on complete 06:26:05.5, idle off 06:26:08.0.
+- **`cainfo`** (`userspace/debug/cainfo.c`, workflow `a71-debug-tools`, run `51813179599`): prints the render server's state through
+  `CARenderServerGetInfo(port, pid, flags)`. backboardd answers only with the entitlements `com.apple.QuartzCore.get-info`
+  and `com.apple.QuartzCore.debug` (the first build lacked get-info: "no answer"). Installed at `/var/tmp/cainfo`. Next: dump
+  a bad and a good boot and compare the poster's context, layer host and image queue.
+- Pixel 9 Pro port (`appmeloncreator/iTensor`, iOS 27, HakiOS kernel, Mali): Weather and the App Store ended about 2 s after
+  asking for Metal because the plug-in gave them no device; naming them as Metal clients fixed both. Ours also refuses
+  processes that are not listed (`sweetmtlextra`, 3 slots); in the current boot SpringBoard, chronod, WidgetRenderer_Default
+  and the MapKit snapshot service were refused. To test with Weather.
+- Current boot, late: backboardd was refused large RGBA16Float textures ("the GPU driver would not allocate a 1024x2240x1"),
+  38 times, pool 759 MiB of its 768 MiB window. Not investigated.
