@@ -1,0 +1,28 @@
+2155: log how launchd's children end
+
+watchdogd is started again every 10 s (90 times in 15 minutes) and wifip2pd as often, with nothing in the log about why.
+One line per exit, 400 at most. No change in behaviour.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 79c3da6..047b933 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1647,6 +1647,18 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* watchdogd and wifip2pd come back every 10 s: say how launchd's own children end */
++	if (p->p_ppid == 1) {
++		static _Atomic uint32_t sweet_exits;
++		if (os_atomic_inc_orig(&sweet_exits, relaxed) < 400) {
++			printf("SWEET EXIT: %s[%d] status %d signal %d reason %u code 0x%llx\n", p->p_comm, proc_getpid(p),
++			    WEXITSTATUS(rv), WTERMSIG(rv), exit_reason ? exit_reason->osr_namespace : 0,
++			    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ull);
++		}
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.

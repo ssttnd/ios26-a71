@@ -1,0 +1,60 @@
+2154: a shutdown that hangs while unmounting still resets the phone
+
+After a71:recovery the phone stopped at "hfs: unmount initiated" and stayed off USB. Once all processes are gone, a
+30 s timer resets it (with the chosen mode) if the unmount has not ended. The hang itself is not explained yet; the line
+"SWEET REBOOT: the shutdown did not end" marks it.
+
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 433e88a..cfcbcbf 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -70,6 +70,9 @@
+ #include <IOKit/IOMessage.h>
+ 
+ #include <sys/kdebug.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/thread_call.h>
++#endif
+ 
+ uint32_t system_inshutdown = 0;
+ uint32_t final_shutdown_stage = 0;
+@@ -182,6 +185,24 @@ extern int vm_swapfile_create_thread_running;
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int sweet_reboot_restart(int panic_restart);
++
++/*
++ * The unmount of the root volume hung once (last line "hfs: unmount initiated") and the phone had to be restarted by
++ * hand. By then every process is gone and the volume was synced; give the rest a deadline.
++ */
++#define SWEET_REBOOT_DEADLINE_S 30
++
++static void
++sweet_reboot_deadline(__unused thread_call_param_t a, __unused thread_call_param_t b)
++{
++	printf("SWEET REBOOT: the shutdown did not end in %d s after the processes were gone, resetting now\n",
++	    SWEET_REBOOT_DEADLINE_S);
++	(void)sweet_reboot_restart(0);
++}
++#endif
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+@@ -291,6 +312,14 @@ reboot_kernel(int howto, char *message)
+ 
+ 		startTime = mach_absolute_time();
+ 		proc_shutdown(FALSE);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (!(howto & (RB_HALT | RB_PANIC))) {
++			thread_call_t call = thread_call_allocate(sweet_reboot_deadline, NULL);
++			uint64_t when;
++			clock_interval_to_deadline(SWEET_REBOOT_DEADLINE_S, NSEC_PER_SEC, &when);
++			thread_call_enter_delayed(call, when);
++		}
++#endif
+ 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
+ 
+ #if DEVELOPMENT || DEBUG
