@@ -9,6 +9,7 @@
  * The target is only read; a port made here is given back.
  */
 #include <mach/mach.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,11 +18,13 @@
 #define VTABLE          0x1ee98c720ull
 #define CACHE_BASE      0x180000000ull
 #define ADDR(x)         ((x) & 0x7fffffffffull)
-#define CHUNK           (4u << 20)
+#define CHUNK           (1u << 20)
 
 extern kern_return_t mach_vm_region_recurse(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *, natural_t *,
     vm_region_recurse_info_t, mach_msg_type_number_t *);
 extern kern_return_t mach_vm_read_overwrite(vm_map_read_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t,
+    mach_vm_size_t *);
+extern kern_return_t mach_vm_page_range_query(vm_map_read_t, mach_vm_offset_t, mach_vm_size_t, mach_vm_address_t,
     mach_vm_size_t *);
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -106,11 +109,24 @@ main(int argc, char **argv)
 		if (region(task, &at, &size, &info) != KERN_SUCCESS) {
 			break;
 		}
-		if ((info.protection & 3) != 3 || size > (512ull << 20) || info.pages_resident + info.pages_swapped_out == 0) {
+		if ((info.protection & 3) != 3) {
 			continue;
 		}
 		for (mach_vm_size_t off = 0; off < size; off += CHUNK) {
-			mach_vm_size_t ask = size - off < CHUNK + 0x100 ? size - off : CHUNK + 0x100, got = 0;
+			/* malloc reserves gigabytes: read only the windows that have a page in memory or in the compressor */
+			static int disp[CHUNK / 4096];
+			mach_vm_size_t count = (size - off < CHUNK ? size - off : CHUNK) / vm_page_size, got = 0;
+			if (mach_vm_page_range_query(task, at + off, count * vm_page_size, (mach_vm_address_t)(uintptr_t)disp,
+			    &count) == KERN_SUCCESS) {
+				bool used = false;
+				for (mach_vm_size_t i = 0; i < count; i++) {
+					used |= (disp[i] & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0;
+				}
+				if (!used) {
+					continue;
+				}
+			}
+			mach_vm_size_t ask = size - off < CHUNK + 0x100 ? size - off : CHUNK + 0x100;
 			if (mach_vm_read_overwrite(task, at + off, ask, (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS) {
 				continue;
 			}
