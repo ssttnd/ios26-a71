@@ -1,0 +1,26 @@
+name: a71-debug-tools
+# Small command-line tools for looking at the running phone (userspace/debug/cainfo.c).
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/a71-rtc-wallpaper]
+    paths: [userspace/debug/cainfo.*, .github/workflows/debug-tools.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build cainfo
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Werror -o out/cainfo userspace/debug/cainfo.c
+          codesign --force --sign - --pagesize 4096 --entitlements userspace/debug/cainfo.entitlements out/cainfo
+          codesign --verify --strict out/cainfo
+          (cd out && shasum -a 256 cainfo > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a71-debug-tools
+          path: out/
