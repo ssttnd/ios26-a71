@@ -3686,3 +3686,7 @@ on hold (state above).
   4. Bluetooth: their `bt_hci.h` has reply lengths for all Broadcom vendor commands.
   5. fsck: the 32-bit cut is in `CopyDiskBlocks` / `WriteBufferToDisk` (`SRepair.c`), same in current Apple and Debian
      sources; fix = cast to uint64_t before the shift, build our own.
+- Wallpaper in that boot (owner): absent after the restart, appeared later. `build/shot-1225-home.png` shows it. The log
+  (from line 314748) has early poster snapshot failures (`no content` x6, `mid-update` x7) and one home snapshot
+  `completed SUCCESSFULLY in 3.465298 seconds`. Guess: the home wallpaper shows only once such a snapshot succeeds,
+  so look at why the early attempts fail and are not repeated soon.
