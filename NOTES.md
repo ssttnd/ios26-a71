@@ -3764,3 +3764,13 @@ State: 2149 and 2150 apply to the tree with the A71 series; not compiled, not bo
 only) is replaced by one build with 2147-2150. Next: pack with the arguments of `fast.img`, flash, look for the
 `SWEET AMP` and `frames are scaled by` lines, compare `copy_us` and repeat `build/bench.sh` and `build/appopen.sh`; then
 `sweetamp=0` and `sweetfb_threads=1` separately.
+- Kernel build with 2147-2150: CI `51811630303` (`96fa4c7`); `51809890971` was cancelled while still queued.
+- **App installation, from the Note9 port** (owner sent it; `WiktorWdowiak/scion-crownlte`, `docs/appstore-anisette.md`,
+  iOS 16.5; "theirs" = from that page):
+  - Theirs: `installd` staging fails with ENOTSUP because `MIFileManager` uses `clonefile` (staging mode 2) and the volume is
+    not APFS; switching to mode 1 (copy) fixes it. Our root is HFS+, so the same failure is likely (guess). Observed: the
+    A71's `mobile_installation.log*` has no clonefile/ENOTSUP line, and TrollStore is the only app in the bundle folder,
+    so ordinary installation was probably never exercised. Next: install one small free app and read that log.
+  - Theirs: App Store apps install but are killed at launch (encrypted, no FairPlay). Their sign-in and purchases rest on a
+    macOS VM answering for the phone and on stubbed FairPlay checks. Not taken over, same decision as on 11-24; only
+    the installation fix is.
