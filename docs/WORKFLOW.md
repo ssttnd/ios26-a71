@@ -70,6 +70,22 @@ Reboot once before concluding a build is broken; it has always booted the second
   (2026-11-20). Install at mount only.
 - Do not touch bootloaders, recovery, modem, persist or the backups. Other destructive steps need the owner's OK.
 
+## Checking and repairing the iOS root (HFS)
+
+From TWRP. `SWEET HFSINC` lines in the USB log mean the volume is damaged: repair it before testing anything else.
+
+1. `python -X utf8 tools/a71-hfs-scan.py ADB_EXE` (read only): bad records and cross-linked ranges.
+2. `python -X utf8 tools/a71-hfs-metadata-backup.py ADB_EXE build/hfs-meta-DATE` (read only, ~375 MB).
+3. Push `build/fsck-arm64/fsck-arm64.tgz` to `/tmp`, unpack, and use a loop device limited to the volume:
+   `losetup -S 25769803776 /dev/block/loop1 /dev/block/sda32`. **Never run fsck on sda32 itself.** Run `-f -n` first;
+   `-f -y` needs the owner's OK. Run `-f -n` again, then `losetup -d /dev/block/loop1`.
+4. `a71-hfs-diffmap.py ADB_EXE build/ios26-root-a71-23G90.img`: system files must still match the image. If not,
+   `a71-hfs-restore-extents.py`.
+
+Journal: `tools/a71-hfs-enable-journal.py ADB_EXE [--write]` turns it on once `/.journal` and `/.journal_info_block`
+exist and the volume is clean. On a journaled volume an unclean reset leaves transactions in the journal, and our
+readers and fsck in TWRP then see an older state: reboot iOS cleanly before reading or repairing.
+
 ## Buttons and touch from the PC (xnu 2144)
 
 Write to `logs/usb-command.txt` (USB logger running): `a71:key:N[:MS]` (0 power, 1 volume up, 2 volume down,

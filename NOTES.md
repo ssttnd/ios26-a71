@@ -3618,3 +3618,24 @@ on hold (state above).
   are still blank, and wallpaper remains black on the home screen. Owner
   reports intermittent gray squares. The captured frame does not identify
   which smaller squares they mean. No further device writes or UI gestures.
+
+## 2026-12-25 — HFS damage: cause, repair, journal (Claude)
+
+- The phone ran 2146 (`96c7140f...`) with the RTC right. USB log `logs/usb-1225-a.txt`: 349 `SWEET HFSINC` lines,
+  one `BlockMarkFreeInternal() trying to free unallocated blocks <5254931, 62>`. Home shot `build/shot-1225-b.png`:
+  all icons painted except Calendar, black wallpaper, two white widget tiles ("Waiting...").
+- TWRP, read only: header `0x80004000` (inconsistent), `a71-hfs-scan.py` 2 records with size > blocks
+  (`tasks.sqlite-wal`, `CloudKitMetadata-wal`) and 9 cross-linked ranges, all under `/private/var` (WALs, tracev3).
+- `sweet_hfs` is Apple's hfs-715.120.4 with only 5 small port diffs (checked against the public tag), so this is not a porting bug.
+- How the damage spreads (read in the code, fits every bad file seen): `TruncateFileC` lowers `ff_blocks` first, then
+  stops at the first `BlockDeallocate` error. Blocks freed so far stay named by the extent records and are given to
+  the next file; `ff_size` is not lowered, so the record later fails with EINVAL (`hfs_cnode.c:946`).
+  Patch 2147 (`694cbc0`) drops the reference even when freeing fails. Kernel CI `51797100667`.
+- Where the first damage comes from (guess): the root has no journal, so a reset during a sync leaves the bitmap and
+  the catalog out of step. The Redmi donor's root is journaled. Also seen: `unmount(0) /` often has no completion
+  line before the reset; not explained.
+- Metadata backup before the repair: `build/hfs-meta-1225/` (375 MB, 14 extents, hashes match the phone).
+- Owner approved the repair and the journal. `fsck.hfsplus -f -y` on the size-limited loop: repaired, exit 0; a
+  second `-n` is clean (`build/fsck-y-1225.txt`). Rescan: 0 bad, 0 overlapping; header `0x80000100`.
+- `tools/a71-hfs-enable-journal.py` (new) tested in the VM on a volume from `mkfs.hfsplus -J`: journal bits removed,
+  then enabled by the tool; info block and header fields equal the original, fsck clean.
