@@ -100,7 +100,11 @@ jobs:
           s = p.read_text()
           old = "'ir3-shift-split.patch','ir3-ssbo-subdword.patch'):"
           assert s.count(old) == 1, 'donor Mesa patch list changed'
-          p.write_text(s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch'):"))
+          s = s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch'):")
+          # The donor builds Mesa without its disk cache; mesa-ir3-disk-cache.patch needs it.
+          off = "'-Dshader-cache=disabled'"
+          assert s.count(off) == 1, 'donor Mesa options changed'
+          p.write_text(s.replace(off, "'-Dshader-cache=enabled'"))
           PY
       - name: Build the SweetMetal2 compatibility bundle
         env:
