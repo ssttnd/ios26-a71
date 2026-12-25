@@ -6,6 +6,26 @@ import re
 from hashlib import sha256
 from pathlib import Path
 
+# ccache refuses to cache a compilation with -MJ (the compile_commands.json fragment), and nothing here reads
+# that file, so drop the flag and the target that collects the fragments.
+AFTER_PATCHES = '    get_xnu\n    patches\n'
+NO_COMPILE_DB = r'''    sed -i '' 's| -MJ $(@:o=o.json)||' "${WORK_DIR}/xnu/makedefs/MakeInc.rule"
+    sed -i '' '/^do_build_all:: do_build_compile_commands_json$/d' "${WORK_DIR}/xnu/makedefs/MakeInc.kernel"
+    if grep -rqe ' -MJ ' "${WORK_DIR}/xnu/makedefs" ||
+        grep -qe '^do_build_all::.*compile_commands' "${WORK_DIR}/xnu/makedefs/MakeInc.kernel"; then
+        error "compile_commands.json generation is still enabled"
+        exit 1
+    fi
+'''
+# mig, the CTF tools and AvailabilityVersions do not depend on our XNU patches. The headers installed after this
+# point do, so the snapshot for the CI cache is taken here.
+AFTER_TOOLS = '    build_dtrace\n    build_availabilityversions\n'
+SAVE_TOOLS = r'''    if [ -n "${HOST_TOOLS_SAVE:-}" ]; then
+        rm -rf "${HOST_TOOLS_SAVE}"
+        ditto "${FAKEROOT_DIR}" "${HOST_TOOLS_SAVE}"
+    fi
+'''
+
 
 def stage(builder, donor, adreno_donor=None):
     xnu = Path(__file__).resolve().parents[1] / 'xnu'
@@ -27,8 +47,13 @@ def stage(builder, donor, adreno_donor=None):
         '"$PATCH" "$APPLY_CHECK" >&2; exit 1 ;;\n'
         '                esac\n'
     )
-    file.write_text(source.replace(firehose, firehose.replace('arm64e', 'arm64e arm64'))
-                    .replace(rejected, guard + rejected), encoding='utf-8', newline='\n')
+    source = (source.replace(firehose, firehose.replace('arm64e', 'arm64e arm64'))
+              .replace(rejected, guard + rejected))
+    for anchor, extra in ((AFTER_PATCHES, NO_COMPILE_DB), (AFTER_TOOLS, SAVE_TOOLS)):
+        if source.count(anchor) != 1:
+            raise SystemExit('unexpected darwin-xnu-build main(), use the pinned revision')
+        source = source.replace(anchor, anchor + extra)
+    file.write_text(source, encoding='utf-8', newline='\n')
 
     sources = [p for d in (donor_series, xnu / 'patches-12377')
                for p in sorted(d.iterdir()) if p.suffix in ('.sh', '.patch')]

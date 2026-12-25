@@ -3693,3 +3693,8 @@ on hold (state above).
   Timeline (phone clock): MercuryPosterExtension exec 06:48:32 and again 06:48:41, failures 06:48:35-06:48:46, home
   snapshot started about 06:48:57 and succeeded 06:49:00; the lock one never succeeded in this log. When exactly the
   wallpaper became visible was not observed (screenshot 06:53), so the link to the snapshot is unproven.
+- Kernel CI speed-up (owner approved): ccache 4.14.4 (pinned hash) through XNU's own `CCACHE`, `-MJ` removed because ccache
+  refuses it, cached host tools, no Homebrew, time limits, stage times. Tested locally only: staging, the edits on the
+  real makefiles, `tools/ci/stamp.py`, `tools/ci/limit.py`. Homebrew's API lists no Intel bottles for bash, gum and cmake;
+  most likely that is why the tool step "hung" in `51797100667` and is slow in `51801050795` (guess, no step log yet).
+  Next: when `51801050795` ends, one test build; its kernel hash must equal that run's kernel (same kernel sources).

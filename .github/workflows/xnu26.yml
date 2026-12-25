@@ -65,6 +65,11 @@ jobs:
   kernel:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 135
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_VERSION: 4.14.4
+      CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,6 +93,8 @@ jobs:
             python3 tools/stage-xnu26.py dxb berg
           fi
       - name: Select Xcode and install build tools
+        id: tools
+        timeout-minutes: 8
         run: |
           xc=$(find /Applications -maxdepth 1 -name 'Xcode_26.1*.app' | sort -V | tail -1)
           if [ -z "$xc" ]; then
@@ -97,22 +104,77 @@ jobs:
           echo "DEVELOPER_DIR=$xc/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$xc"
           xcodebuild -version
-          brew install jq gum bash cmake ninja
-          # Xcode is already selected. Satisfy the builder's xcodes check on older runner images.
-          if ! command -v xcodes >/dev/null; then
-            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-            sudo chmod +x /usr/local/bin/xcodes
+          # Homebrew has no Intel bottles for bash, gum and cmake any more and would build them from source,
+          # so use what the runner image has and install only what is really missing.
+          missing=
+          for tool in jq cmake ninja; do
+            command -v "$tool" >/dev/null || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 python3 tools/ci/limit.py 180 2 brew install $missing
           fi
+          # build.sh only checks that these two exist: Xcode is already selected and gum is for its menu.
+          for tool in xcodes gum; do
+            if ! command -v "$tool" >/dev/null; then
+              printf '#!/bin/sh\nexit 0\n' | sudo tee "/usr/local/bin/$tool" >/dev/null
+              sudo chmod +x "/usr/local/bin/$tool"
+            fi
+          done
+          name="ccache-$CCACHE_VERSION-darwin"
+          python3 tools/ci/limit.py 180 2 curl -fsSL -o "$RUNNER_TEMP/ccache.tgz" \
+            "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz"
+          echo "$CCACHE_SHA256  $RUNNER_TEMP/ccache.tgz" | shasum -a 256 -c -
+          tar xzf "$RUNNER_TEMP/ccache.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/ccache" --version | head -1
+          # XNU's makefiles prefix the compiler with $CCACHE. Identify clang by version, not by file time.
+          echo "CCACHE=$RUNNER_TEMP/$name/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=string:$(xcrun clang --version | head -1)" >> "$GITHUB_ENV"
+          echo "xcode=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+      - name: Restore host tools
+        id: host-tools
+        uses: actions/cache/restore@v4
+        with:
+          path: host-tools
+          key: xnu26-tools-v1-${{ runner.arch }}-${{ env.MACOS_VERSION }}-${{ env.DXB_SHA }}-${{ steps.tools.outputs.xcode }}
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: xnu26-ccache-v1-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: xnu26-ccache-v1-${{ runner.arch }}-
       - name: Build XNU 12377
+        id: build
         working-directory: dxb
+        env:
+          HOST_TOOLS_HIT: ${{ steps.host-tools.outputs.cache-hit }}
         run: |
+          set -o pipefail
+          if [ "$HOST_TOOLS_HIT" = true ]; then
+            ditto ../host-tools fakeroot
+          else
+            export HOST_TOOLS_SAVE="$GITHUB_WORKSPACE/host-tools"
+          fi
+          "$CCACHE" --zero-stats
           rc=0
-          bash build.sh > build.log 2>&1 || rc=$?
+          bash build.sh 2>&1 | python3 ../tools/ci/stamp.py build.log || rc=$?
+          "$CCACHE" --show-stats
           tail -80 build.log
           if [ "$rc" -ne 0 ]; then
             grep -aE 'error:|Required project patch rejected' build.log | tail -100 || true
           fi
           exit "$rc"
+      - name: Save host tools
+        if: steps.host-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: host-tools
+          key: ${{ steps.host-tools.outputs.cache-primary-key }}
+      - name: Save compiler cache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: xnu26-ccache-v1-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Collect build log
         if: always()
         run: |
