@@ -84,12 +84,15 @@ jobs:
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_GRADIENT_PHI_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_WHOLE_TEXTURE_VIEW_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DEPTH_STENCIL_ONLY_PATCH']], check=True)
+              subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DONTCARE_PATCH']], check=True)
               # Mesa patch: prepare_mesa applies everything listed from tools/mesa.
               import shutil
               shutil.copy2(os.environ['A71_IR3_SAMPLER_PATCH'],
                            os.path.join(generated, 'tools', 'mesa', 'a71-ir3-sampler-index.patch'))
               shutil.copy2(os.environ['A71_MESA_BUFFER_TEXTURE_PATCH'],
                            os.path.join(generated, 'tools', 'mesa', 'a71-freedreno-buffer-texture.patch'))
+              shutil.copy2(os.environ['A71_MESA_DISK_CACHE_PATCH'],
+                           os.path.join(generated, 'tools', 'mesa', 'a71-ir3-disk-cache.patch'))
           PY
           python3 - <<'PY'
           from pathlib import Path
@@ -97,7 +100,7 @@ jobs:
           s = p.read_text()
           old = "'ir3-shift-split.patch','ir3-ssbo-subdword.patch'):"
           assert s.count(old) == 1, 'donor Mesa patch list changed'
-          p.write_text(s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch'):"))
+          p.write_text(s.replace(old, "'ir3-shift-split.patch','ir3-ssbo-subdword.patch','a71-ir3-sampler-index.patch','a71-freedreno-buffer-texture.patch','a71-ir3-disk-cache.patch'):"))
           PY
       - name: Build the SweetMetal2 compatibility bundle
         env:
@@ -110,11 +113,16 @@ jobs:
           A71_GRADIENT_PHI_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-gradient-pointer-phi.patch
           A71_WHOLE_TEXTURE_VIEW_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-whole-texture-view.patch
           A71_DEPTH_STENCIL_ONLY_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-depth-stencil-only.patch
+          A71_DONTCARE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-dontcare-clear.patch
+          A71_MESA_DISK_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-disk-cache.patch
           A71_MESA_BUFFER_TEXTURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-buffer-texture.patch
           A71_IR3_SAMPLER_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-sampler-index.patch
         run: |
-          brew install bison flex ninja
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          # Homebrew has no Intel bottle for flex any more; macOS has the same 2.6.4, and the image has ninja.
+          flex --version
+          ninja --version
+          python3 tools/ci/limit.py 600 1 brew install bison
+          export PATH="$(brew --prefix bison)/bin:$PATH"
           python3 redmi/tools/build-sweet-native-metal.py
       - uses: actions/upload-artifact@v4
         with:

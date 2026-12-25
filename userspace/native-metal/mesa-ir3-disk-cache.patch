@@ -1,0 +1,83 @@
+Enable the ir3 disk cache on Darwin, keyed by the library's LC_UUID, one directory per user.
+
+diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -7,6 +7,63 @@
+ 
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
++
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* A Mach-O library has no build id note, but the linker gives every build its own LC_UUID. */
++static bool
++ir3_image_uuid(char out[33])
++{
++   Dl_info info;
++   if (!dladdr((void *)ir3_disk_cache_init, &info) || !info.dli_fbase)
++      return false;
++
++   const struct mach_header_64 *header = info.dli_fbase;
++   if (header->magic != MH_MAGIC_64)
++      return false;
++
++   const struct load_command *command = (const void *)(header + 1);
++   for (uint32_t i = 0; i < header->ncmds; i++) {
++      if (command->cmd == LC_UUID) {
++         const struct uuid_command *uuid = (const void *)command;
++         for (unsigned j = 0; j < 16; j++)
++            snprintf(out + 2 * j, 3, "%02x", uuid->uuid[j]);
++         return true;
++      }
++      command = (const void *)((const char *)command + command->cmdsize);
++   }
++   return false;
++}
++
++/* Mesa creates its cache directory with mode 0700, so the first system user to get there would lock the
++ * others out. Give every user a directory of its own below MESA_SHADER_CACHE_DIR.
++ */
++static bool
++ir3_use_own_cache_dir(void)
++{
++   static bool done, ok;
++   if (done)
++      return ok;
++   done = true;
++
++   const char *base = getenv("MESA_SHADER_CACHE_DIR");
++   char path[1024];
++   if (!base || !base[0] ||
++       snprintf(path, sizeof(path), "%s/%u", base, (unsigned)geteuid()) >= (int)sizeof(path))
++      return false;
++   mkdir(path, 0700);
++   ok = access(path, W_OK) == 0 && setenv("MESA_SHADER_CACHE_DIR", path, 1) == 0;
++   fprintf(stderr, "SweetNativeMetal: shader cache %s: %s\n", path, ok ? "on" : "not writable, off");
++   return ok;
++}
++#endif
+ 
+ #define debug 0
+ 
+@@ -34,8 +91,11 @@
+       return;
+ 
+ #ifdef __APPLE__
+-   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
+-   return;
++   char uuid[33];
++   if (!ir3_use_own_cache_dir() || !ir3_image_uuid(uuid))
++      return;
++   compiler->disk_cache =
++      disk_cache_create(fd_dev_name(compiler->dev_id), uuid, ir3_shader_debug_hash_key());
+ #else
+    const char *renderer = fd_dev_name(compiler->dev_id);
+    const struct build_id_note *note =
