@@ -1,0 +1,107 @@
+2153: say where CoreAnimation's memory entry port becomes null
+
+2151 printed nothing for SpringBoard while backboardd still got a compressed image with a null port. QuartzCore sends 0
+when either the memory entry or the extra reference on it failed. This prints every failure of a VM_COPY entry, of adding
+a send right, a null port sent to the render server, and a right lost on receipt. No change in behaviour.
+
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..189e658 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2193,6 +2193,10 @@ ipc_kmsg_inflate_port_descriptor(
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int proc_selfpid(void);
++#endif
++
+ static mach_msg_return_t
+ ipc_kmsg_copyin_port_descriptor(
+ 	mach_msg_port_descriptor_t *dsc,
+@@ -2225,6 +2229,12 @@ ipc_kmsg_copyin_port_descriptor(
+ 		}
+ 		dsc->name = port;
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/* the messages of CoreAnimation's render server */
++		if (ikm_header(kmsg)->msgh_id >= 40000 && ikm_header(kmsg)->msgh_id < 40300) {
++			printf("SWEET PORT: %d sends message %d with port 0x%x\n", proc_selfpid(), ikm_header(kmsg)->msgh_id, name);
++		}
++#endif
+ 		dsc->name = CAST_MACH_NAME_TO_PORT(name);
+ 	}
+ 
+@@ -3764,8 +3774,16 @@ ipc_kmsg_copyout_port_descriptor(
+ 	mach_msg_return_t mr;
+ 
+ 	/* Copyout port right carried in the message */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	bool sweet_valid = IP_VALID(dsc->name);
++#endif
+ 	mr = ipc_kmsg_copyout_port(space, dsc->name, dsc->disposition,
+ 	    NULL, &name);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_valid && !MACH_PORT_VALID(name)) {
++		printf("SWEET PORT: %d received port 0x%x instead of a right, 0x%x\n", proc_selfpid(), name, mr);
++	}
++#endif
+ 	dsc->u_name = CAST_MACH_NAME_TO_PORT(name);
+ 	return mr;
+ }
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 210ba20..b423210 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -885,6 +885,10 @@ mach_port_get_refs(
+  *		KERN_UREFS_OVERFLOW	Urefs would overflow.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int proc_selfpid(void);
++#endif
++
+ kern_return_t
+ mach_port_mod_refs(
+ 	ipc_space_t             space,
+@@ -920,6 +924,11 @@ mach_port_mod_refs(
+ 	/* space is write-locked and active */
+ 
+ 	kr = ipc_right_delta(space, name, entry, right, delta); /* unlocks */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (kr != KERN_SUCCESS && right == MACH_PORT_RIGHT_SEND && delta > 0) {
++		printf("SWEET PORT: %d mod_refs of send right 0x%x by %d failed 0x%x\n", proc_selfpid(), name, delta, kr);
++	}
++#endif
+ 	return kr;
+ }
+ 
+diff --git a/osfmk/vm/vm_memory_entry.c b/osfmk/vm/vm_memory_entry.c
+index ab89f87..e9afd21 100644
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -112,6 +112,10 @@ vm_memory_entry_get_offset_in_page(
+ 	return offset_in_page;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int proc_selfpid(void);
++#endif
++
+ static inline kern_return_t
+ mach_make_memory_entry_cleanup(
+ 	kern_return_t           kr,
+@@ -126,6 +130,13 @@ mach_make_memory_entry_cleanup(
+ 	    "%p kr 0x%x\n", target_map, VM_SANITIZE_UNSAFE_UNWRAP(offset_u),
+ 	    VM_SANITIZE_UNSAFE_UNWRAP(*size_u), permission, user_entry,
+ 	    vm_sanitize_get_kr(kr));
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (permission & MAP_MEM_VM_COPY) {
++		printf("SWEET MEMENTRY: %d VM_COPY of 0x%llx size 0x%llx perm 0x%x failed 0x%x\n", proc_selfpid(),
++		    (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(offset_u), (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(*size_u), permission,
++		    vm_sanitize_get_kr(kr));
++	}
++#endif
+ 	/*
+ 	 * Set safe size and object_handle value on failed return
+ 	 */
