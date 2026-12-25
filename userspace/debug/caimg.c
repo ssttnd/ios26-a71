@@ -32,7 +32,7 @@ region(task_t task, mach_vm_address_t *at, mach_vm_size_t *size, vm_region_subma
 	for (;;) {
 		mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
 		kern_return_t kr = mach_vm_region_recurse(task, at, size, &depth, (vm_region_recurse_info_t)info, &n);
-		if (kr != KERN_SUCCESS || !info->is_submap) {
+		if (kr != KERN_SUCCESS || !info->is_submap || depth >= 8) {
 			return kr;
 		}
 		depth++;
@@ -81,6 +81,7 @@ show(task_t task, uint64_t at, const uint8_t *o)
 int
 main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc != 2) {
 		fprintf(stderr, "usage: caimg PID\n");
 		return 1;
@@ -100,7 +101,7 @@ main(int argc, char **argv)
 	printf("slide 0x%llx, vtable 0x%llx\n", (unsigned long long)slide, (unsigned long long)want);
 	mach_vm_address_t at = 0;
 	mach_vm_size_t size = 0;
-	for (;; at += size) {
+	for (unsigned n = 0; n < 200000 && at < (1ull << 39); n++, at += size) {
 		vm_region_submap_info_data_64_t info;
 		if (region(task, &at, &size, &info) != KERN_SUCCESS) {
 			break;
