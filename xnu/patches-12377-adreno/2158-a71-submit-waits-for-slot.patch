@@ -1,0 +1,36 @@
+2158: a GPU submit waits for a free job slot instead of failing.
+
+The kernel has 24 job slots for all Metal clients. With all of them taken a submit returned kIOReturnBusy and, after
+Mesa's few retries, the command buffer was lost. Seen on the A71 for iconservicesagent while backboardd drew.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index b3b8500..60ff11d 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -523,6 +523,26 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+   result=core_->importBo(&request,task_,&reply);
+   if(!result)memcpy(args->structureOutput,&reply,sizeof reply);
+  } else if(!result)result=core_->dispatch(selector,args->structureInput,input,args->structureOutput,output,&backend.clock);
++ /* 2158: every job slot is taken. This returned kIOReturnBusy; Mesa then waited for its own oldest fence and tried
++  * again, 8 times, while backboardd took each slot that came free, and the command buffer was dropped ("submit failed:
++  * -16"): an icon or a glass layer that was never drawn. Wait here for a slot, with the lock released between tries. */
++ if(result==kIOReturnBusy && (selector==NativeAdrenoMethodSubmit || selector==NativeAdrenoMethodSubmitResources)) {
++  static unsigned waits=0,given_up=0;
++  const uint64_t full_since=backend.clock.now_us(backend.clock.cookie);
++  uint64_t waited_us=0;
++  while(result==kIOReturnBusy && waited_us<2000000) {
++   IOLockUnlock(backend.lock);
++   IOSleep(1);
++   IOLockLock(backend.lock);
++   if(!mounted_ || closed_ || !healthy()) {result=kIOReturnNotReady;break;}
++   result=core_->dispatch(selector,args->structureInput,input,args->structureOutput,output,&backend.clock);
++   waited_us=backend.clock.now_us(backend.clock.cookie)-full_since;
++  }
++  if(result==kIOReturnBusy)++given_up;
++  if(++waits<=8 || waits%256==0 || result)
++   IOLog("SWEET RENDER: submit waited %llu us for a job slot (%u waits, %u given up) result=%#x\n",waited_us,waits,
++    given_up,result);
++ }
+  if(result==kIOReturnBusy && selector==NativeAdrenoMethodBoFree && free_waited) {
+   /* 0218: something still holds it: the full drain, as before */
+   static unsigned refused=0;
