@@ -43,7 +43,12 @@ static double IShapeTop = -1, IShapeH = 0;   // status bar exclusion rect (Shape
 static double IInterW = 9.0;       // privacy dot slot
 static long IHomeType = 0;         // 0 = SpringBoard's own
 
-static IMP IOrigInsets, IOrigHomeType;
+// -[SBFolderView updateVisibleColumnRange] (SpringBoardHome 0x1c17fbe74) asks iconVisibilityHandling what to do while a
+// page scrolls: 1 (Apple's) builds and removes icon views column by column, 0 a page at a time, 2 keeps every page's
+// icons. Building them took about half of SpringBoard's main thread during a swipe on the A71.
+static long IIconHandling = 2;     // preference IconVisibility; -1 = SpringBoard's own
+
+static IMP IOrigInsets, IOrigHomeType, IOrigHandling;
 
 static double INum(NSDictionary *d, NSString *k, double def) {
     id v = d[k];
@@ -89,6 +94,14 @@ static void IInstall(void) {
         dispatch_once(&once, ^{ ILOG("home screen type %lu (override %ld)", own, IHomeType); });
         return IHomeType > 0 ? (unsigned long)IHomeType : own;
     }, &IOrigHomeType);
+    if (IIconHandling >= 0 && IIconHandling <= 2) {
+        Class root = NSClassFromString(@"SBRootFolderView");
+        IHook(@"SBFolderView", NSSelectorFromString(@"iconVisibilityHandling"), NO, ^long long(id self) {
+            if (root && [self isKindOfClass:root]) return IIconHandling;
+            return ((long long (*)(id, SEL))IOrigHandling)(self, NSSelectorFromString(@"iconVisibilityHandling"));
+        }, &IOrigHandling);
+        ILOG("icon visibility handling %ld", IIconHandling);
+    }
 }
 
 // Permanent pill (preference AlwaysPill, default YES): an iPhone's idle island is the black sensor housing and
@@ -214,6 +227,7 @@ __attribute__((constructor)) static void IInit(void) {
         IShapeTop = INum(p, @"ShapeTop", IShapeTop);
         IShapeH = INum(p, @"ShapeHeight", IShapeH);
         IHomeType = (long)INum(p, @"HomeScreenType", IHomeType);
+        IIconHandling = (long)INum(p, @"IconVisibility", IIconHandling);
         if (!p[@"RestartStalePosterBoard"] || [p[@"RestartStalePosterBoard"] boolValue]) IRestartStalePosterBoard();
         if (p[@"AlwaysPill"]) IAlwaysPill = [p[@"AlwaysPill"] boolValue];
         ICornerR = INum(p, @"CornerRadius", ICornerR);
