@@ -1,0 +1,61 @@
+2152: copy mode keeps two frames in flight
+
+SwapWait(N) answered "complete" only after N was copied to the panel, so drawing, GPU, tick and copy ran in series.
+Now N may wait for the tick while N+1 is drawn. sweetfb_copydepth=1 restores the old order for an A/B test.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bf9e21d..a99f77e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -396,6 +396,7 @@ public:
+ 	bool          fSwapSync;
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
+ 	uint32_t      fCopyDone;        /* sweet 2011: newest swap id whose frame the copy path has finished reading */
++	uint32_t      fSwapBefore;      /* sweet 2152: the swap id received before fSwapNewest */
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	/*
+@@ -1529,6 +1530,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	uint64_t prevAbs = fPendAbs;
+ 	fPendFence = sweet_gpu_fence_snapshot();
+ 	fPendAbs = mach_absolute_time();
++	__atomic_store_n(&fSwapBefore, fSwapNewest, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
+ 	{
+ 		struct sweet_fb_trace_rec *tr = &sweet_fb_trace[get32(rec, 0x50) & (SWEET_FB_TRACE_N - 1)];
+@@ -2314,6 +2316,20 @@ AppleCLCD::swapWaitInner(uint32_t id)
+ 			copysync = v != 0;
+ 			IOLog("SWEET FB: copy-mode swap completion %s (sweetfb_copysync)\n", copysync ? "after the copy" : "immediate");
+ 		}
++		/*
++		 * Sweet 2152: waiting for the copy of N itself ran CoreAnimation, the GPU, the wait for the tick and the copy one
++		 * after another: a frame longer than one refresh took two, 23-28 a second, and a third of the waits gave up. As on
++		 * the direct path (0217), N is also answered complete when it is the newest swap and the one before it has been
++		 * copied: N waits for the tick while N+1 is drawn. Never more than one frame waits, so of the three surfaces one is
++		 * always free, and N keeps its in-use hold until it was copied. sweetfb_copydepth=1: as before.
++		 */
++		static int copydepth = -1;
++		if (copydepth < 0) {
++			int v = 2;
++			PE_parse_boot_argn("sweetfb_copydepth", &v, sizeof(v));
++			copydepth = v >= 2 ? 2 : 1;
++			IOLog("SWEET FB: copy mode keeps %d frame(s) in flight (sweetfb_copydepth)\n", copydepth);
++		}
+ 		if (!copysync || fPowerOff || id == 0) {
+ 			return kIOReturnSuccess;
+ 		}
+@@ -2323,7 +2339,13 @@ AppleCLCD::swapWaitInner(uint32_t id)
+ 		uint64_t t0 = mach_absolute_time(), limit;
+ 		nanoseconds_to_absolutetime((uint64_t)fVsyncUS * 1500, &limit);
+ 		for (bool waited = false;; waited = true) {
+-			if ((int32_t)(__atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) - id) >= 0) {
++			uint32_t copied = __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE);
++			bool ready = (int32_t)(copied - id) >= 0;
++			if (!ready && copydepth >= 2) {
++				uint32_t before = __atomic_load_n(&fSwapBefore, __ATOMIC_ACQUIRE);
++				ready = __atomic_load_n(&fSwapNewest, __ATOMIC_ACQUIRE) == id && before != id && (int32_t)(copied - before) >= 0;
++			}
++			if (ready) {
+ 				if (waited) {
+ 					fSt.swapWaits++;
+ 					fSt.swapWaitAbs += mach_absolute_time() - t0;
