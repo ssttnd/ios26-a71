@@ -3811,3 +3811,13 @@ only) is replaced by one build with 2147-2150. Next: pack with the arguments of 
 - Galaxy S20 port (`jesvi-eulah/Jesvi-iOS`, `docs/devices/x1slte/display.md`; ideas): raise SpringBoard's 20-30 fps animation
   caps, faster touch scan, fewer rendered pixels (750x1624). The repository's last commit is 27 November, so the new
   "Fixed FPS" video's change may not be in it.
+- **Kernel 2151 result (observed, 2026-12-25):** `build/perf/k2151.img` `94dd4789...e4fd65e` flashed from TWRP, readback
+  OK, on the phone now. The black-wallpaper error came again (`CompressedImage port is MACH_PORT_NULL!`, SpringBoard's context
+  `(decode-error)`), with no `SWEET MEMENTRY` line: `vm_map_copyin` did not refuse the image, so the physically contiguous
+  guess above is wrong. Not logged by 2151: a size of zero, a refused argument, a failed extra reference
+  (`mach_port_mod_refs`; QuartzCore then sends 0), a right lost in the message.
+- `caimg PID` (`userspace/debug/caimg.c`) looks for CompressedImage objects in a process and repeats the call. It found none in
+  SpringBoard in that boot (90 MiB read). Either they are already freed or the search misses them; no conclusion from it.
+- **Kernel 2152 + 2153** (`0a40886`, CI `51828011039`, started, not booted): 2153 logs each of those cases as `SWEET MEMENTRY` /
+  `SWEET PORT`; 2152 keeps two frames in flight in copy mode (boot argument `sweetfb_copydepth`, 1 = old way).
+- `a71:recovery` hung once during shutdown (last line `hfs: unmount initiated`), the phone had to be restarted by hand.
