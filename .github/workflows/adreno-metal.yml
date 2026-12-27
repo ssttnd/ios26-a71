@@ -26,6 +26,12 @@ jobs:
           persist-credentials: false
       - name: Tools
         run: |
+          # -fc++-static-destructors=thread-local needs the clang of Xcode 26
+          xc=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
+          [ -n "$xc" ] || { echo "no Xcode 26 on this runner"; ls /Applications; exit 1; }
+          sudo xcode-select -s "$xc"
+          xcodebuild -version
+          xcrun --sdk iphoneos clang --version | head -1
           brew install -q bison flex ninja meson coreutils gpatch llvm
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" -q install mako pyyaml packaging setuptools
@@ -45,15 +51,22 @@ jobs:
             git -C nami apply "$GITHUB_WORKSPACE/$p"
           done
       - name: Mesa cache
-        uses: actions/cache@v4
+        id: mesa
+        uses: actions/cache/restore@v4
         with:
           path: hmesa
-          key: hmesa-${{ runner.arch }}-${{ hashFiles('nami/metal/compiler/**') }}
+          key: hmesa-xc26-${{ runner.arch }}-${{ hashFiles('nami/metal/compiler/**') }}
       - name: Mesa compiler for iOS
         run: |
           mkdir -p hmesa
           [ -f hmesa/mesa.tar.xz ] || curl -fsSL -o hmesa/mesa.tar.xz https://archive.mesa3d.org/mesa-25.0.7.tar.xz
           PARTS=ios bash nami/metal/compiler/build-mesa.sh "$PWD/hmesa" "$PWD/hmesa/mesa.tar.xz"
+      - name: Keep Mesa even when the driver fails
+        if: steps.mesa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: hmesa
+          key: ${{ steps.mesa.outputs.cache-primary-key }}
       - name: Driver
         run: |
           mkdir -p bin

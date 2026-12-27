@@ -1,0 +1,38 @@
+# /var/local/hmetal/env on the A71, read by NamiMetal.bundle in every process that uses Metal.
+# KEY=V backboardd only; *:KEY=V every process; NAME[,NAME2]:KEY=V those processes.
+# From NamiOS' bench/hm-env.default, without what our kernel lacks: UBWC scanout (HM_UBWC_DISPLAY) and the
+# display flag on submissions (HM_GATE_FLAG).
+*:HM_CA_DEEP_FB=0
+*:HM_CA_FB_COMPRESSION=0
+*:HM_CA_IOSURFACE_COMPRESSION=0
+*:HM_POOL_LOG=30
+*:HM_PREWARM=0
+*:HM_GATE_FLAG=0
+*:HM_UBWC_DISPLAY=0
+*:HM_SUBMIT_BOLIST=0
+HM_PREWARM=1
+HM_DEFER=1
+backboardd:HM_SPEC_ASYNC=1
+backboardd:HM_RT_CACHE=32
+backboardd:HM_RT_CACHE_IDLE_S=10
+backboardd:HM_RT_CACHE_SLACK=100
+backboardd:HM_POOL_KEEP_MB=16
+backboardd:HM_FETCH_LIGHT=1
+backboardd:HM_FETCH_ORDER=3
+backboardd:HM_BARRIER_LIGHT=1
+backboardd:HM_CLEAR_DCE=2
+backboardd:HM_CULL=3
+backboardd:HM_REUSE=1
+backboardd:CA_BACKDROP_SCALE=2
+backboardd:CA_DISABLE_THROTTLE=1
+Maps:HM_GMEM=auto,128
+Maps:HM_GMEM_DEPTH=1
+Maps:HM_RT_CACHE=64
+Maps:HM_RT_CACHE_SLACK=100
+Maps:HM_RT_CACHE_IDLE_S=10
+Maps:HM_POOL_KEEP_MB=8
+Photos:HM_GMEM=auto,128
+Photos:HM_GMEM_DEPTH=1
+MercuryPosterExtension:HM_MSAA_FALLBACK=2
+MercuryPosterExtension:HM_GMEM=0
+WidgetRenderer_Default:RB_MAX_GLYPH_MASK_AREA=262144
