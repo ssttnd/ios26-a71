@@ -5,10 +5,10 @@ no identity requests, the modem's own radio preference, low power without a SIM.
 
 diff --git a/phone/wifi/cell.c b/phone/wifi/cell.c
 new file mode 100644
-index 0000000..dbd496b
+index 0000000..08e5dc2
 --- /dev/null
 +++ b/phone/wifi/cell.c
-@@ -0,0 +1,966 @@
+@@ -0,0 +1,999 @@
 +/*
 + * cell: the modem's cellular side, seen from wland's QRTR link. The modem firmware wland boots for
 + * the WLAN PD is the whole MPSS image, so its QMI services (DMS 2, NAS 3, VOICE 9, UIM 0xb, ...)
@@ -33,6 +33,7 @@ index 0000000..dbd496b
 +#include <sys/sysctl.h>
 +#include <notify.h>
 +#include "cell.h"
++#include "radio.h"
 +#include "qmi.h"
 +
 +enum { C_DMS, C_UIM, C_NAS, C_VOICE };
@@ -113,15 +114,30 @@ index 0000000..dbd496b
 +	out[l] = 0;
 +}
 +
++static struct { int c; uint32_t n; uint8_t b[256]; } outq[24];
++static unsigned outq_n;
++static unsigned start_wanted;	/* services seen and not asked anything yet, a bit each */
++
 +static int send_req(int c, uint16_t msg, struct qmi_buf *q)
 +{
 +	if (!srv[c].up)
 +		return -1;
-+	(void)msg;
 +	size_t n = qmi_finish(q);
 +	if (!n)
 +		return -1;
-+	return qrtr_send(QRTR_TYPE_DATA, CELL_PORT0 + (uint32_t)c, srv[c].node, srv[c].port, q->b, (uint32_t)n);
++	/*
++	 * A71 (0034): not from here. This runs in the handler of a packet from the modem, and a send may wait for the modem
++	 * by taking in more packets inside it: at the first try the modem's request for the WLAN firmware got lost that way
++	 * and Wi-Fi never came up. cell_poll sends them, one a round, when no packet is being handled or sent.
++	 */
++	if (n > sizeof(outq[0].b) || outq_n == sizeof(outq) / sizeof(outq[0])) {
++		printf("cell: request %#x (%zu bytes) dropped\n", msg, n);
++		return -1;
++	}
++	outq[outq_n].c = c;
++	outq[outq_n].n = (uint32_t)n;
++	memcpy(outq[outq_n++].b, q->b, n);
++	return 0;
 +}
 +
 +static void req_start(int c, struct qmi_buf *q, uint16_t msg)
@@ -362,7 +378,7 @@ index 0000000..dbd496b
 +		srv[c].port = port;
 +		printf("[%6llu] cell: %s service at %u:%x (version %u instance %u)\n", (unsigned long long)now_ms(), svc_name[c], node, port,
 +		       version_instance & 0xff, version_instance >> 8);
-+		start_service(c);
++		start_wanted |= 1u << c;
 +	}
 +}
 +
@@ -945,6 +961,23 @@ index 0000000..dbd496b
 +static void cell_poll_once(void)
 +{
 +	uint64_t now = now_ms();
++	if (outq_n && !link_nested) {
++		unsigned c = (unsigned)outq[0].c;
++		if (srv[c].up)
++			qrtr_send(QRTR_TYPE_DATA, CELL_PORT0 + c, srv[c].node, srv[c].port, outq[0].b, outq[0].n);
++		memmove(outq, outq + 1, --outq_n * sizeof(outq[0]));
++	}
++	if (start_wanted) {	/* Wi-Fi first: the modem's questions begin when it is up, or after 40 s without it */
++		static uint64_t first;
++		if (!first)
++			first = now;
++		if (!radio_joined() && now - first < 40000)
++			return;
++		for (int c = 0; c < CELL_PORTS; c++)
++			if (start_wanted & 1u << c)
++				start_service(c);
++		start_wanted = 0;
++	}
 +	if (srv[C_NAS].up && now >= next_sig) {
 +		simple(C_NAS, 0x4f);
 +		next_sig = now + 30000;		/* (indications tell the changes) */
@@ -1006,7 +1039,7 @@ index 0000000..e93911e
 +
 +#endif
 diff --git a/phone/wifi/link.c b/phone/wifi/link.c
-index cc301d6..a54462e 100644
+index cc301d6..bd58750 100644
 --- a/phone/wifi/link.c
 +++ b/phone/wifi/link.c
 @@ -4,6 +4,7 @@
@@ -1017,7 +1050,47 @@ index cc301d6..a54462e 100644
  #include <string.h>
  #include <time.h>
  #include "glink.h"
-@@ -341,18 +342,26 @@ static void handle_data(const uint8_t *d, uint32_t n)
+@@ -203,7 +204,19 @@ static int rx_one(void)
+ 			uint32_t n = rxoff;
+ 			rxoff = 0;
+ 			glink_send(GLINK_CMD_RX_DONE_W_REUSE, LCID, p2, NULL, 0);
+-			handle_data(rxbuf, n);
++			/* A71 (0034): the handler gets its own copy. It may send, a send may wait, and the wait takes in the
++			 * next packets: they went into the buffer the handler was still reading. */
++			uint8_t small[2048], *own = n <= sizeof(small) ? small : malloc(n);
++			if (n > sizeof(rxbuf) || !own) {
++				LOG("glink: packet of %u bytes lost\n", n);
++			} else {
++				memcpy(own, rxbuf, n);
++				link_nested++;
++				handle_data(own, n);
++				link_nested--;
++			}
++			if (own != small)
++				free(own);
+ 			return 1;
+ 		}
+ 		break;
+@@ -279,7 +292,18 @@ static int find_intent(uint32_t len)
+ }
+ 
+ /* One packet into one of the modem's intents (requested if none fits), in chunks of 8K as Linux does. */
++static int link_send_now(const void *data, uint32_t len);
++int link_nested;
++
+ int link_send(const void *data, uint32_t len)
++{
++	link_nested++;
++	int r = link_send_now(data, len);
++	link_nested--;
++	return r;
++}
++
++static int link_send_now(const void *data, uint32_t len)
+ {
+ 	uint64_t start = now_ms(), end = start + 3000;
+ 	int i, asked = 0;
+@@ -341,18 +365,26 @@ static void handle_data(const uint8_t *d, uint32_t n)
  int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
  	      const void *payload, uint32_t len)
  {
@@ -1048,6 +1121,18 @@ index cc301d6..a54462e 100644
  }
  
  int qrtr_new_server(uint32_t service, uint32_t version, uint32_t instance, uint32_t port)
+diff --git a/phone/wifi/link.h b/phone/wifi/link.h
+index 0d4e75d..259abf7 100644
+--- a/phone/wifi/link.h
++++ b/phone/wifi/link.h
+@@ -27,6 +27,7 @@ int link_up(qrtr_cb_t cb, unsigned timeout_ms);
+ extern unsigned link_traffic;		/* A71 (0031): counts what came or went, so that a quiet link may sleep */
+ int link_poll(unsigned ms);		/* handle what arrived; for ms (0 = just once) */
+ int link_send(const void *data, uint32_t len);
++extern int link_nested;	/* A71 (0034): a packet is being handled or sent further up the stack */
+ int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+ 	      const void *payload, uint32_t len);
+ int qrtr_new_server(uint32_t service, uint32_t version, uint32_t instance, uint32_t port);
 diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
 index ef18e79..abe2aeb 100644
 --- a/phone/wifi/wland.c
