@@ -1,0 +1,19 @@
+#!/bin/bash
+# clang for the iPhoneOS SDK. The driver's core is built with -fc++-static-destructors=thread-local, which Apple's clang
+# does not know: those files go through Homebrew's LLVM (LLVM_CLANG) with the SDK's own libc++ headers; everything else,
+# and every link, through Apple's.
+sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+flag=-fc++-static-destructors=thread-local
+has= obj= args=()
+for a in "$@"; do
+	case $a in
+	"$flag") has=1; continue;;
+	-c) obj=1;;
+	esac
+	args+=("$a")
+done
+if [ -n "$has" ] && [ -n "$obj" ]; then
+	exec "$LLVM_CLANG" --no-default-config -target arm64-apple-ios16.0 -isysroot "$sdk" -nostdinc++ \
+		-isystem "$sdk/usr/include/c++/v1" "$flag" "${args[@]}" -Wno-error
+fi
+exec xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" "${args[@]}"

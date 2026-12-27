@@ -26,7 +26,6 @@ jobs:
           persist-credentials: false
       - name: Tools
         run: |
-          # -fc++-static-destructors=thread-local needs the clang of Xcode 26
           xc=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
           [ -n "$xc" ] || { echo "no Xcode 26 on this runner"; ls /Applications; exit 1; }
           sudo xcode-select -s "$xc"
@@ -40,6 +39,7 @@ jobs:
             echo "$d" >> "$GITHUB_PATH"
           done
           echo "LLVM_AS=$(brew --prefix llvm)/bin/llvm-as" >> "$GITHUB_ENV"
+          echo "LLVM_CLANG=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
       - name: Source
         run: |
           git init -q nami
@@ -70,7 +70,7 @@ jobs:
       - name: Driver
         run: |
           mkdir -p bin
-          printf '#!/bin/sh\nexec xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot %s "$@"\n' "$(xcrun --sdk iphoneos --show-sdk-path)" > bin/ios-cc
+          tr -d '\r' < userspace/adreno-metal/ios-cc > bin/ios-cc
           chmod +x bin/ios-cc
           set -a; . hmesa/hmesa.env; set +a
           IOS_CC="$PWD/bin/ios-cc" MESA=1 HMETAL_HOST_TESTS=0 sh nami/metal/build.sh
