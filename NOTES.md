@@ -4010,3 +4010,37 @@ Fallback image: `build/perf/k2167-log2.img`.
   random red. The translated shader looks right with all constants 0. Cause not known; needs the ir3 code from the phone.
 - **Do not fill the root volume.** It is 24 GB and 98 % full. A 145 MB dump of mine filled it: SpringBoard restarted, apps would
   not launch, and launchd rebooted "to device recovery environment" (it came back to iOS by itself). Check `df -k /` first.
+
+## 2026-12-28, night — kernels 2171-2173, the direct Metal driver, room for the root (HANDOFF, stopped on the owner's request)
+
+**On the phone:** kernel 2173 (CI 52164348938, `build/perf/k2173.img`, sha256 9f679ddb..., VERIFY OK), the old Metal bundle.
+Known good before it: `build/perf/k2170b.img`. The new Metal driver is NOT installed.
+
+- **2173 (one boot observed):** SpringBoard and backboardd start once (before, the kernel killed and restarted both), unlock by an
+  injected swipe worked on the first try, calendar and clock icons there. A real finger was not tested on this boot. On the
+  boot before (2171) the swipe to unlock did nothing until SpringBoard was restarted; the cause is a guess (the double start).
+- **Boot logo does not show (owner: only text).** The log says `SWEET LOGO: drawn`. Probable cause, from the source:
+  `sweet_bootlog_start()` in `osfmk/console/video_console.c` draws the log itself in graphics mode when `-v` is in the boot
+  arguments, and does not look at `sweet_console_muted`. Next: check that `-v` is in the image's command line; return early there
+  when the logo was drawn. Then look at the change from logo to lock screen (the owner wants a smooth one, as on an iPhone).
+- **Device tree limit (observed):** above 0x4c000 bytes every process gets "unreadable entitlements" and launchd goes to recovery.
+  Cause not known. `build/a71-pack-kernel.py` now refuses such an image; the logo is 2.5 KB for that reason.
+- **`sweetgpudelay=1` breaks the GPU start** (errno 35: touch's ldoc11 vote must come first). 2173 waits for the rails instead.
+- **Direct driver (NamiMetal), first build and first run:** CI 52164400933, jobs macos-26 and macos-15 passed (the Intel job was
+  cancelled); artifact in `build/adreno-52164400933`. Run on 2171 with `hmtest.sh` from `/var/local/hmt`, nothing installed:
+  1. `probe` was the last to submit when the kernel reported `GPU LOST` (RBBM_INT=0, no SMMU fault, CP_STATUS1=0x8103430e). Its
+     output was lost (pipe buffer), so the test that hung is not known. Its built-in kernels are compiled for the A620
+     (`tools/kernels.mk`, CHIP_ID); whether that is the cause is not known. Build them with the A618's id.
+  2. `hmbench`: the empty buffer W1 passed; W2 (a clear) failed, but the GPU may already have been hung by `probe`, so this says
+     nothing about W2 yet.
+  3. Every pipeline was refused: "reader: unsupported module record 20" (`compiler/air/air_module.c`): the metallib comes from
+     Xcode 26. Find out what record 20 holds before skipping it.
+  Next: fix 1 and 3, and after a fresh boot run `hmbench` ALONE first (`--only W1,W2`), then `probe` with unbuffered output
+  (`ssh -tt`). A hang costs a reboot: the picture flips between the last two frames and a screenshot is black.
+- **Root volume 24 GiB -> about 116 GB (owner approved; order: copies, driver test, then grow).** Copies done:
+  `backup/2026-12-28` (61 partitions, hashes checked) and `build/hfs-meta-2026-12-28`. **Nothing grown yet.** Steps in TWRP:
+  fsck -n on a size-limited read-only loop, `tools/a71-hfs-grow.py ADB build/hfs-grow-2026-12-28 --write`, fsck on a loop of
+  116366770176 bytes, boot, `df`. Then update the loop size in WORKFLOW and ROOT_BYTES in `tools/a71-payload.py`.
+- `backup/2026-11-06`, the restore image AGENTS.md named, is no longer on this PC (when it went is not known).
+  `backup/2026-12-28/boot.img` (kernel 2170) takes its place.
+- Free on `/`: about 370 MB. `/var/local/hmt` (20 MB, the driver test) can go when the tests are done.
