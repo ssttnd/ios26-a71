@@ -1,0 +1,69 @@
+diff --git a/phone/wifi/link.c b/phone/wifi/link.c
+index 8257a9a..cc301d6 100644
+--- a/phone/wifi/link.c
++++ b/phone/wifi/link.c
+@@ -223,8 +223,16 @@ static int rx_one(void)
+ 	return 1;
+ }
+ 
++/*
++ * A71 (0031): a round is some thirty system calls, and it ran every millisecond: a fifth of a CPU, day and night. The
++ * main loop (ms >= 100) sleeps 10 ms a round when nothing has come or gone for 50 ms; the first packet ends that.
++ */
++unsigned link_traffic;
++
+ int link_poll(unsigned ms)
+ {
++	static unsigned seen;
++	static uint64_t busy_at;
+ 	uint64_t end = now_ms() + ms;
+ 	int n = 0;
+ 	do {
+@@ -232,9 +240,14 @@ int link_poll(unsigned ms)
+ 			n++;
+ 		if (link_idle)
+ 			link_idle();
++		if (link_traffic + (unsigned)n != seen) {
++			seen = link_traffic + (unsigned)n;
++			busy_at = now_ms();
++		}
+ 		if (ms)
+-			delay_ms(1);
++			delay_ms(ms >= 100 && now_ms() - busy_at > 50 ? 10 : 1);
+ 	} while (now_ms() < end);
++	seen = link_traffic;
+ 	return n;
+ }
+ 
+diff --git a/phone/wifi/link.h b/phone/wifi/link.h
+index 0eab90a..0d4e75d 100644
+--- a/phone/wifi/link.h
++++ b/phone/wifi/link.h
+@@ -24,6 +24,7 @@ extern unsigned link_stats[4];	/* remote RX_DONE, RX_DONE_W_REUSE, our intent re
+ extern void (*link_idle)(void);	/* called every poll round */
+ uint64_t link_ms(void);		/* since the first call */
+ int link_up(qrtr_cb_t cb, unsigned timeout_ms);
++extern unsigned link_traffic;		/* A71 (0031): counts what came or went, so that a quiet link may sleep */
+ int link_poll(unsigned ms);		/* handle what arrived; for ms (0 = just once) */
+ int link_send(const void *data, uint32_t len);
+ int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index c39c2ea..b0030af 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -329,6 +329,7 @@ static void ce_poll(void)
+ 			htc_rx(c, buf, n);
+ 			ce_post(c);
+ 			posted = 1;
++			link_traffic++;
+ 		}
+ 		if (posted)
+ 			ce_wr(c, DR_WR_IDX, s->dst_wr);
+@@ -351,6 +352,7 @@ static int ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer
+ 	desc_put(s->src_pa + (uint64_t)slot * DESC, bpa, (uint16_t)len, (uint16_t)((transfer_id << 4) & 0xfff0));
+ 	s->src_wr = (slot + 1) & mask;
+ 	s->tx++;
++	link_traffic++;
+ 	wr32(SHADOW_PA + 4 * c, s->src_wr);		/* shadow SR write index of CE c */
+ 	return 0;
+ }

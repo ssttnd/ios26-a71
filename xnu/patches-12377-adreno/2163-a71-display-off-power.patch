@@ -1,0 +1,180 @@
+2163: slow CPUs while the display is off; the USB input limit tries again after a sag.
+
+diff --git a/bsd/dev/sweet_a71.c b/bsd/dev/sweet_a71.c
+index 36364e4..a7a725a 100644
+--- a/bsd/dev/sweet_a71.c
++++ b/bsd/dev/sweet_a71.c
+@@ -268,13 +268,15 @@ sweet_a71_cable_in(void)
+  * before, is the wireless input's (s2mu106_set_chgin_input_current and _wcin_). USB stayed at 500 mA.
+  * STATUS5 (0x13) tells what holds the input back: 0x04 this limit, 0x08 the source's falling voltage.
+  * Start at 1000 mA; while the limit is what holds and the voltage does not fall, add 100 mA a poll up to
+- * sweetcharge, and take 100 mA off when the voltage falls. A cable that goes away within 30 s of a
++ * sweetcharge, and take 50 mA off when the voltage falls (2163: that holds for two minutes, then 50 mA more is
++ * tried again; it held until the next cable). A cable that goes away within 30 s of a
+  * raise means a port that switched itself off: stay below that current until the next boot. There is no
+  * temperature watch here, so the battery gets at most 1500 mA.
+  */
+ #define A71_INPUT_START 1000u
+ static unsigned a71_input_ceiling = 1800;
+ static bool a71_input_seen;             /* a cable was in at the last poll */
++static uint64_t a71_input_sagged;       /* seconds of uptime when the voltage last fell, 0: not with this cable */
+ static uint64_t a71_input_raised;       /* seconds of uptime at the last raise, 0: none since the cable came */
+ 
+ static uint64_t
+@@ -308,6 +310,7 @@ sweet_a71_charge_track(unsigned max_ma, int cable)
+ 			printf("SWEET CHARGE: the cable went away at %u mA, not above %u mA from now on\n", now, a71_input_ceiling);
+ 		} else if (a71_input_seen) {
+ 			a71_input_ceiling = 1800;       /* the next source is another one */
++			a71_input_sagged = 0;
+ 		}
+ 		if (a71_input_seen) {
+ 			a71_input_seen = false;
+@@ -321,12 +324,16 @@ sweet_a71_charge_track(unsigned max_ma, int cable)
+ 		return;
+ 	}
+ 	unsigned top = max_ma < a71_input_ceiling ? max_ma : a71_input_ceiling;
++	if (a71_input_sagged) {
++		const unsigned held = a71_uptime() - a71_input_sagged < 120 ? now : now + 50;
++		top = top < held ? top : held;
++	}
+ 	unsigned next = now;
+ 	if ((s5 & 0x08) && now > 500) {
+-		next = now - 100 < 500 ? 500 : now - 100;
+-		a71_input_ceiling = next;
++		next = now - 50 < 500 ? 500 : now - 50;
++		a71_input_sagged = a71_uptime();
+ 	} else if ((s5 & 0x04) && !(s5 & 0x08) && now < top) {
+-		next = now < A71_INPUT_START ? A71_INPUT_START : now + 100;
++		next = a71_input_sagged ? now + 50 : now < A71_INPUT_START ? A71_INPUT_START : now + 100;
+ 		next = next > top ? top : next;
+ 	}
+ 	if (next == now) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index d5eb19e..094eceb 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -396,7 +396,7 @@ SweetBattery::poll(void)
+ 		if (charge_ma && external && fPolls % 12 == 0) {
+ 			sweet_a71_charge_set(charge_ma);    /* again each minute: a replug can reset it */
+ 		}
+-		if (fPolls % 60 == 0) {
++		if (fPolls % 12 == 0) {
+ 			IOLog("SWEET BATTERY: s2mu106 %u%% %umV %dmA\n", percent, mv, ma);
+ 		}
+ 		if (fPolls % 120 == 0) {
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 5e0997b..404d06f 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -218,6 +218,26 @@ sweet_cpu_measure_khz(void)
+ 	return ns ? (iterations * 64 * 1000000ULL) / ns : 0;
+ }
+ 
++/*
++ * 2163 (0198 of the iOS 16 kernel): with the display off the CPUs and the L3 run at the fastest row of their lowest
++ * voltage. There is no deeper idle state than WFI here, and at the top row the phone drew all a USB port gives with
++ * its screen dark.
++ */
++static volatile uint32_t *sweet_osm_regs[3];
++static uint32_t sweet_osm_best[3], sweet_osm_calm[3];
++
++extern "C" void sweet_cpufreq_low(int low);
++extern "C" void
++sweet_cpufreq_low(int low)
++{
++	for (unsigned d = 0; d < 3; d++) {
++		if (sweet_osm_regs[d] != NULL) {
++			sweet_osm_regs[d][SWEET_OSM_PERF_STATE / 4] = low ? sweet_osm_calm[d] : sweet_osm_best[d];
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
+ static void
+ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+     uint64_t pa, unsigned first_cpu, int mode)
+@@ -238,7 +258,8 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 		return;
+ 	}
+ 	uint32_t khz[SWEET_OSM_LUT_MAX] = {0};
+-	unsigned rows = 0, best = SWEET_OSM_LUT_MAX;
++	unsigned rows = 0, best = SWEET_OSM_LUT_MAX, calm = 0;
++	uint32_t volt0 = 0;
+ 	for (unsigned i = 0; i < SWEET_OSM_LUT_MAX; i++) {
+ 		const uint32_t data = osm[(SWEET_OSM_FREQ_LUT + i * SWEET_OSM_LUT_ROW) / 4];
+ 		const uint32_t volt = osm[(SWEET_OSM_VOLT_LUT + i * SWEET_OSM_LUT_ROW) / 4];
+@@ -251,6 +272,11 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 			break;
+ 		}
+ 		rows = i + 1;
++		if (i == 0) {
++			volt0 = volt & 0xfff;
++		} else if (cores != 1 && (volt & 0xfff) == volt0) {
++			calm = i;
++		}
+ 		/* core_count 1 marks a boost-only row (LUT_TURBO_IND). */
+ 		if (cores != 1 && (best == SWEET_OSM_LUT_MAX || khz[i] > khz[best])) {
+ 			best = i;
+@@ -265,6 +291,12 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 	if (mode == 1 && best < rows && best != state) {
+ 		osm[SWEET_OSM_PERF_STATE / 4] = best;
+ 		__builtin_arm_dsb(DSB_SY);
++		if (domain < 3) {
++			sweet_osm_best[domain] = best;
++			sweet_osm_calm[domain] = calm;
++			sweet_osm_regs[domain] = osm;
++		}
++		IOLog("SWEET CPUFREQ: domain %u with the display off: lut %u = %u kHz\n", domain, calm, khz[calm]);
+ 		IOSleep(5);
+ 		const uint64_t after = sweet_cpu_measure_khz();
+ 		IOLog("SWEET CPUFREQ: domain %u selected lut %u = %u kHz; readback perf_state=%u current_vote=%#x (%u kHz) measured after=%llu kHz\n",
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e61be7c..804b309 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -59,6 +59,7 @@ sweet_bootlog_keep(void)
+ }
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void sweet_cpufreq_low(int low);     /* SweetCPU.cpp, 2163 */
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+ #include "../../../bsd/dev/sweet_board.h"
+ #include "../../../bsd/dev/sweet_spmi.h"
+@@ -1232,6 +1233,27 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fBlackDone = true;
+ 			fb->blackout();
+ 		}
++		/* 2163: three seconds later the CPUs slow down and this comes 20 times a second. sweetpowersave=0: never. */
++		static int save = -1;
++		if (save < 0) {
++			int v = 1;
++			PE_parse_boot_argn("sweetpowersave", &v, sizeof(v));
++			save = v != 0;
++		}
++		if (save) {
++			IOLockLock(fb->fLock);
++			const uint32_t step = fb->fPowerOff ? ++fb->fFadeStep : 0;
++			if (step == 180) {
++				sweet_cpufreq_low(1);
++			}
++			IOLockUnlock(fb->fLock);
++			if (step == 180) {
++				IOLog("SWEET FB: display off for a while: CPUs slow\n");
++			}
++			if (step >= 180) {
++				nextUS = 50000;
++			}
++		}
+ 		sender->setTimeoutUS(nextUS);
+ 		return;
+ 	}
+@@ -4212,6 +4234,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
++				if (!off && fFB->fFadeStep >= 180) {
++					sweet_cpufreq_low(0);
++				}
+ 				fFB->fEmptyBlackArmed = !off;   /* 0233: the first swap after the display comes on may be layerless: black */
+ 				fFB->fFadeStep = 0;
+ 				fFB->fBlackDone = false;
