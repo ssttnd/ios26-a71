@@ -1,0 +1,91 @@
+diff --git a/tools/mesa/air/air_to_nir.c b/tools/mesa/air/air_to_nir.c
+index 71f83f5..909d712 100644
+--- a/tools/mesa/air/air_to_nir.c
++++ b/tools/mesa/air/air_to_nir.c
+@@ -733,6 +733,7 @@ md_key(const struct air_md *node, const char *key)
+ }
+ 
+ static bool md_interface_int(struct air_ctx *, const struct air_md *, unsigned, uint64_t *);
++static const char *md_key_str(const struct air_md *, const char *);
+ 
+ static bool
+ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
+@@ -741,6 +742,29 @@ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
+    return i >= 0 && md_int(node, i + 1, out);
+ }
+ 
++/* `air.location_index` of a resource. Usually a constant, but Metal allows
++ * `[[texture(expr)]]` with an expression over function constants, and then the
++ * operand is a global (`__metal_implicit_attr_int_expr_N`) that the module's
++ * static initializer writes. VideoToolbox's VTMTSComputeFunction1x1 numbers all
++ * its textures that way: read as "no index", source and destination both became
++ * texture 0 and the kernel wrote its result into its source (A71, 2026-12-25:
++ * a black quarter in every saved wallpaper picture). An expression without a
++ * known value is an error: a guessed index writes into somebody else's texture.
++ */
++static bool
++md_binding_index(struct air_ctx *c, const struct air_md *node, uint64_t *out)
++{
++   int i = md_key(node, "air.location_index");
++   if (i < 0 || md_int(node, i + 1, out) || md_interface_int(c, node, i + 1, out))
++      return true;
++   if ((unsigned)(i + 1) >= node->num_ops || !node->ops[i + 1] ||
++       node->ops[i + 1]->kind != AIR_MD_VALUE)
++      return true;
++   const char *name = md_key_str(node, "air.arg_name");
++   return air_error(c, "interface: the binding index of %s is an expression without a known value",
++                    name ? name : "an unnamed resource");
++}
++
+ /* the operand after the key, when it is a nested node: the shape Apple uses for
+  * a key whose value is itself a list, as `air.function_constant` is
+  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
+@@ -1505,7 +1529,7 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
+ 
+    int li = md_key(node, "air.location_index");
+    uint64_t set_index = 0, span = 1, size = 0;
+-   if (li < 0 || !md_int(node, li + 1, &set_index))
++   if (li < 0 || !md_interface_int(c, node, li + 1, &set_index))
+       return air_error(c, "interface: an argument buffer (%s) with no air.location_index",
+                        name ? name : "unnamed");
+    if (md_int(node, li + 2, &span) && span != 1)
+@@ -1746,7 +1770,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+        * filled by -[MTLVisibleFunctionTable setFunction:atIndex:] with the linked
+        * function's position + 1 (0: no function). air_call_indirect reads it. */
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      if (!md_binding_index(c, node, &index))
++         return false;
+       add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
+       struct air_ptr p = { .class = AIR_PTR_SSBO, .binding = index, .pointee = t->elem };
+       c->params[param] = air_val_ptr(c, p);
+@@ -1770,7 +1795,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+    if (md_key(node, "air.buffer") >= 0) {
+       uint64_t as = 0, index = 0, size = 0;
+       md_key_int(node, "air.address_space", &as);
+-      md_key_int(node, "air.location_index", &index);
++      if (!md_binding_index(c, node, &index))
++         return false;
+       md_key_int(node, "air.buffer_size", &size);
+       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
+       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+@@ -1804,7 +1830,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+ 
+    if (md_key(node, "air.texture") >= 0) {
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      if (!md_binding_index(c, node, &index))
++         return false;
+       bool sample = md_key(node, "air.sample") >= 0;
+       bool read = md_key(node, "air.read") >= 0;
+       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+@@ -1824,7 +1851,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+ 
+    if (md_key(node, "air.sampler") >= 0) {
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      if (!md_binding_index(c, node, &index))
++         return false;
+       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
+       add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+       c->params[param] = air_val_ptr(c, p);

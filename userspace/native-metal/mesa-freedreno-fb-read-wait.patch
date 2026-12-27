@@ -1,0 +1,40 @@
+freedreno/a6xx: a draw that reads the framebuffer waits for the colour flush before it
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -12,6 +12,7 @@
+ #include "pipe/p_state.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
++#include "util/u_process.h"
+ #include "util/u_string.h"
+ 
+ #include "freedreno_blitter.h"
+@@ -456,8 +457,26 @@
+     * flush before the draw mends it, and so does a UCHE invalidate alone;
+     * the first such draw gets both, as a framebuffer barrier would give.
+     */
++   /* A71: and wait, as fd6_texture_barrier does for a framebuffer barrier. The
++    * flush is only an event: without the wait the texture read of this draw can
++    * come before the colour of the last one has left the CCU, and with sysmem
++    * rendering it then reads memory from before that draw. RenderBox draws a
++    * distance field and reads it back in the next draw of the same pass.
++    */
+    if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
+-      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
++      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_FLUSH_CACHE | FD6_INVALIDATE_CACHE |
++                             FD6_WAIT_FOR_IDLE | FD6_WAIT_FOR_ME;
++   /* SWEET_FBREAD_BARRIER=NAME: a test, the same before every such draw of that process. */
++   else if (unlikely(emit.fs->fb_read)) {
++      static int every = -1;
++      if (every < 0) {
++         const char *who = getenv("SWEET_FBREAD_BARRIER");
++         every = who && !strcmp(who, util_get_process_name());
++      }
++      if (every)
++         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_FLUSH_CACHE | FD6_INVALIDATE_CACHE |
++                                FD6_WAIT_FOR_IDLE | FD6_WAIT_FOR_ME;
++   }
+    ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
+ 
+    if (ctx->batch->barrier)

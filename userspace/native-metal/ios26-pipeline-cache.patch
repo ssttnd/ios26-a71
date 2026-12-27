@@ -1,0 +1,225 @@
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index d78f612..8ff7778 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -40,6 +40,7 @@
+ #include "nir_builder.h"
+ #include "nir_serialize.h"
+ #include "util/blob.h"
++#include "util/mesa-sha1.h"
+ #include "nir_air.h"
+ #include "air_live_resources.inc"
+ #include "air_stage_link.inc"
+@@ -89,6 +90,12 @@
+ #define RWA_COMPUTE_CACHE_SIZE 8
+ #define RWA_COMPUTE_CACHE_KEY_LIMIT (2u * 1024u * 1024u)
+ 
++/* Finished render pipelines kept across their clients' lifetimes, least recently used first out. RenderBox
++ * drops its device state after three idle seconds (#ISGPUIDleTimer in iconservicesagent), and the next icon
++ * then translated and compiled some forty shaders again: 4 of the 5.5 CPU seconds an App Library visit took.
++ */
++#define RWA_RENDER_CACHE_SIZE 96
++
+ struct rwa_compute_variant {
+    void *cso;
+    unsigned refs;
+@@ -97,6 +104,9 @@ struct rwa_compute_variant {
+ };
+ 
+ struct rwa_device {
++   struct rwa_render *render_cache[RWA_RENDER_CACHE_SIZE];
++   uint64_t render_cache_clock;
++   unsigned render_cache_hits, render_cache_misses;
+    struct rwa_compute_variant *compute_cache[RWA_COMPUTE_CACHE_SIZE];
+    unsigned compute_cache_next;
+    bool compute_cache_reported;
+@@ -641,6 +651,7 @@ fail:
+ }
+ 
+ static void release_compute_variant(struct rwa_device *, struct rwa_compute_variant *);
++static void native_render_cache_clear(struct rwa_device *);
+ 
+ void
+ rwa_device_close(struct rwa_device *device)
+@@ -651,6 +662,7 @@ rwa_device_close(struct rwa_device *device)
+       return;
+    if (device->default_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
++   native_render_cache_clear(device);
+    for (unsigned i = 0; i < RWA_COMPUTE_CACHE_SIZE; i++)
+       release_compute_variant(device, device->compute_cache[i]);
+    device->pipe->destroy(device->pipe);
+@@ -5952,6 +5964,11 @@ build_vertex_state(const struct air_shader_info *vinfo,
+  */
+ struct rwa_render {
+    struct rwa_device *device;
++   /* the cache's reference and one for every pipeline object of the client */
++   unsigned refs;
++   uint64_t last_used;
++   unsigned char key[20];
++   struct rwa_render_info made_info;
+    void *mem_ctx;
+ 
+    struct air_shader_info finfo;
+@@ -6752,8 +6769,10 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen
+    return true;
+ }
+ 
+-struct rwa_render *
+-rwa_render_create(struct rwa_device *device,
++static void native_render_free(struct rwa_render *);
++
++static struct rwa_render *
++native_render_create(struct rwa_device *device,
+                   const void *vertex_bitcode, size_t vertex_size,
+                   const char *vertex_entry,
+                   const void *fragment_bitcode, size_t fragment_size,
+@@ -7306,12 +7325,12 @@ rwa_render_create(struct rwa_device *device,
+    return render;
+ 
+ fail:
+-   rwa_render_destroy(render);
++   native_render_free(render);
+    return NULL;
+ }
+ 
+-void
+-rwa_render_destroy(struct rwa_render *render)
++static void
++native_render_free(struct rwa_render *render)
+ {
+    if (!render)
+       return;
+@@ -7372,6 +7391,132 @@ rwa_render_destroy(struct rwa_render *render)
+    free(render);
+ }
+ 
++static void
++native_render_unref(struct rwa_render *render)
++{
++   if (--render->refs == 0)
++      native_render_free(render);
++}
++
++static void
++native_render_cache_clear(struct rwa_device *device)
++{
++   for (unsigned i = 0; i < RWA_RENDER_CACHE_SIZE; i++) {
++      if (device->render_cache[i])
++         native_render_unref(device->render_cache[i]);
++      device->render_cache[i] = NULL;
++   }
++}
++
++/* Everything a pipeline is made from: both modules, the entry points, the attachments, blending and vertex
++ * layout, and the specialization and linked functions set on the device just before the call. */
++static void
++native_key_string(struct mesa_sha1 *sha, const char *text)
++{
++   const uint32_t length = text ? (uint32_t)strlen(text) + 1 : 0;
++   _mesa_sha1_update(sha, &length, sizeof(length));
++   if (length)
++      _mesa_sha1_update(sha, text, length);
++}
++
++static void
++native_key_bytes(struct mesa_sha1 *sha, const void *bytes, size_t size)
++{
++   const uint64_t length = bytes ? size : 0;
++   _mesa_sha1_update(sha, &length, sizeof(length));
++   if (length)
++      _mesa_sha1_update(sha, bytes, size);
++}
++
++struct rwa_render *
++rwa_render_create(struct rwa_device *device,
++                  const void *vertex_bitcode, size_t vertex_size,
++                  const char *vertex_entry,
++                  const void *fragment_bitcode, size_t fragment_size,
++                  const char *fragment_entry,
++                  const struct rwa_render_shape *shape,
++                  struct rwa_render_info *info, char *why, size_t why_size)
++{
++   unsigned char key[20];
++   struct mesa_sha1 sha;
++   _mesa_sha1_init(&sha);
++   native_key_bytes(&sha, vertex_bitcode, vertex_size);
++   native_key_string(&sha, vertex_entry);
++   native_key_bytes(&sha, fragment_bitcode, fragment_size);
++   native_key_string(&sha, fragment_entry);
++   native_key_bytes(&sha, shape, sizeof(*shape));
++   for (unsigned stage = 0; stage < 2; stage++) {
++      _mesa_sha1_update(&sha, &device->constant_count[stage], sizeof(device->constant_count[stage]));
++      for (unsigned i = 0; i < device->constant_count[stage]; i++) {
++         const struct rwa_constant *v = &device->constants[stage][i];
++         const uint64_t words[4] = { v->index, v->bytes, v->bits, v->bits_hi };
++         _mesa_sha1_update(&sha, words, sizeof(words));
++         native_key_string(&sha, v->name);
++      }
++      _mesa_sha1_update(&sha, &device->linked_count[stage], sizeof(device->linked_count[stage]));
++      for (unsigned i = 0; i < device->linked_count[stage]; i++) {
++         native_key_bytes(&sha, device->linked[stage][i].bitcode, device->linked[stage][i].size);
++         native_key_string(&sha, device->linked[stage][i].name);
++      }
++   }
++   _mesa_sha1_final(&sha, key);
++
++   unsigned slot = 0;
++   for (unsigned i = 0; i < RWA_RENDER_CACHE_SIZE; i++) {
++      struct rwa_render *kept = device->render_cache[i];
++      if (kept && !memcmp(kept->key, key, sizeof(key))) {
++         kept->refs++;
++         kept->last_used = ++device->render_cache_clock;
++         device->render_cache_hits++;
++         if (info)
++            *info = kept->made_info;
++         return kept;
++      }
++      const struct rwa_render *worst = device->render_cache[slot];
++      if (worst && (!kept || kept->last_used < worst->last_used))
++         slot = i;
++   }
++
++   struct timespec from, to;
++   clock_gettime(CLOCK_MONOTONIC, &from);
++   struct rwa_render_info made = { 0 };
++   struct rwa_render *render =
++      native_render_create(device, vertex_bitcode, vertex_size, vertex_entry, fragment_bitcode,
++                           fragment_size, fragment_entry, shape, &made, why, why_size);
++   if (!render)
++      return NULL;
++   clock_gettime(CLOCK_MONOTONIC, &to);
++   const long took = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
++   device->render_cache_misses++;
++   static unsigned told;
++   if (took >= 20 && told < 80) {
++      told++;
++      fprintf(stderr, "SweetNativeMetal: pipeline %s + %s made in %ld ms (%u made, %u from the cache)\n",
++              vertex_entry ? vertex_entry : "-", fragment_entry ? fragment_entry : "-", took,
++              device->render_cache_misses, device->render_cache_hits);
++   }
++   render->refs = 1;
++   render->made_info = made;
++   memcpy(render->key, key, sizeof(key));
++   if (info)
++      *info = made;
++   if (render->glass_control)
++      return render; /* a diagnostic that asks its files each time */
++   if (device->render_cache[slot])
++      native_render_unref(device->render_cache[slot]);
++   render->refs++;
++   render->last_used = ++device->render_cache_clock;
++   device->render_cache[slot] = render;
++   return render;
++}
++
++void
++rwa_render_destroy(struct rwa_render *render)
++{
++   if (render)
++      native_render_unref(render);
++}
++
+ /*
+  * Whether one attachment of a pass has the shape the pipeline was compiled for, in the
+  * two ways that are not its pixel format.
