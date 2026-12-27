@@ -1,0 +1,163 @@
+2159: the USB input limit is CTRL1 of the S2MU106, not CTRL2; raise it while the source holds.
+
+diff --git a/bsd/dev/sweet_a71.c b/bsd/dev/sweet_a71.c
+index 76270a1..36364e4 100644
+--- a/bsd/dev/sweet_a71.c
++++ b/bsd/dev/sweet_a71.c
+@@ -15,6 +15,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/proc_internal.h>
++#include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+@@ -261,22 +262,94 @@ sweet_a71_cable_in(void)
+ }
+ 
+ /*
+- * 0201, sweetcharge=MA. The boot chain leaves 500 mA on the input (CTRL2 0x1a = 0x12) and 500 mA into
+- * the battery (CTRL7 0x1f = 0x09), and nothing here negotiates more, so iOS under load drains on a
+- * cable. Same encodings as Samsung's driver: input (mA - 125) / 25 + 3, battery mA / 50 - 1. The
+- * charger still limits itself on a weak source. There is no temperature watch here, so the battery
+- * current stays low: input at most 1800 mA, battery at most 1500 mA.
++ * 0201, sweetcharge=MA. The boot chain leaves 500 mA on the input and 500 mA into the battery (CTRL7
++ * 0x1f = 0x09), and nothing here negotiates more, so iOS under load drains on a cable.
++ * 2159: the USB input's limit is CTRL1 (0x19), encoded (mA - 50) / 25; CTRL2 (0x1a), which this wrote
++ * before, is the wireless input's (s2mu106_set_chgin_input_current and _wcin_). USB stayed at 500 mA.
++ * STATUS5 (0x13) tells what holds the input back: 0x04 this limit, 0x08 the source's falling voltage.
++ * Start at 1000 mA; while the limit is what holds and the voltage does not fall, add 100 mA a poll up to
++ * sweetcharge, and take 100 mA off when the voltage falls. A cable that goes away within 30 s of a
++ * raise means a port that switched itself off: stay below that current until the next boot. There is no
++ * temperature watch here, so the battery gets at most 1500 mA.
+  */
++#define A71_INPUT_START 1000u
++static unsigned a71_input_ceiling = 1800;
++static bool a71_input_seen;             /* a cable was in at the last poll */
++static uint64_t a71_input_raised;       /* seconds of uptime at the last raise, 0: none since the cable came */
++
++static uint64_t
++a71_uptime(void)
++{
++	clock_sec_t s;
++	clock_usec_t u;
++	clock_get_system_microtime(&s, &u);
++	return (uint64_t)s;
++}
++
++static int
++a71_input_set(uint8_t reg, unsigned ma)
++{
++	return a71_i2c_write(42, 43, 0x3d, 0x19, (uint8_t)((reg & 0x80) | (((ma - 50) / 25) & 0x7f)));
++}
++
++/* Every poll. cable: sweet_a71_cable_in(). */
++void
++sweet_a71_charge_track(unsigned max_ma, int cable)
++{
++	static unsigned lines;
++	uint8_t r1 = 0, s5 = 0;
++	if (max_ma < 500 || cable < 0 || sweet_a71_i2c_read(42, 43, 0x3d, 0x19, &r1, 1)) {
++		return;
++	}
++	const unsigned now = (r1 & 0x7f) * 25u + 50u;
++	if (!cable) {
++		if (a71_input_raised && now > A71_INPUT_START && a71_uptime() - a71_input_raised < 30) {
++			a71_input_ceiling = now - 200 < A71_INPUT_START ? A71_INPUT_START : now - 200;
++			printf("SWEET CHARGE: the cable went away at %u mA, not above %u mA from now on\n", now, a71_input_ceiling);
++		} else if (a71_input_seen) {
++			a71_input_ceiling = 1800;       /* the next source is another one */
++		}
++		if (a71_input_seen) {
++			a71_input_seen = false;
++			a71_input_raised = 0;
++			(void)a71_input_set(r1, max_ma < A71_INPUT_START ? max_ma : A71_INPUT_START);
++		}
++		return;
++	}
++	a71_input_seen = true;
++	if (sweet_a71_i2c_read(42, 43, 0x3d, 0x13, &s5, 1)) {
++		return;
++	}
++	unsigned top = max_ma < a71_input_ceiling ? max_ma : a71_input_ceiling;
++	unsigned next = now;
++	if ((s5 & 0x08) && now > 500) {
++		next = now - 100 < 500 ? 500 : now - 100;
++		a71_input_ceiling = next;
++	} else if ((s5 & 0x04) && !(s5 & 0x08) && now < top) {
++		next = now < A71_INPUT_START ? A71_INPUT_START : now + 100;
++		next = next > top ? top : next;
++	}
++	if (next == now) {
++		return;
++	}
++	const int err = a71_input_set(r1, next);
++	if (next > now) {
++		a71_input_raised = a71_uptime();
++	}
++	if (lines++ < 60) {
++		printf("SWEET CHARGE: USB input %u -> %u mA (0x13 %02x) errno=%d\n", now, next, s5, err);
++	}
++}
++
+ void
+ sweet_a71_charge_set(unsigned ma)
+ {
+ 	if (ma < 500) {
+ 		return;
+ 	}
+-	const unsigned in = ma > 1800 ? 1800 : ma, bat = ma > 1500 ? 1500 : ma;
+-	uint8_t r2 = 0, r7 = 0;
+-	int err = sweet_a71_i2c_read(42, 43, 0x3d, 0x1a, &r2, 1);
+-	err = err ? err : sweet_a71_i2c_read(42, 43, 0x3d, 0x1f, &r7, 1);
++	const unsigned bat = ma > 1500 ? 1500 : ma;
++	uint8_t r7 = 0;
++	int err = sweet_a71_i2c_read(42, 43, 0x3d, 0x1f, &r7, 1);
+ 	if (err) {
+ 		printf("SWEET CHARGE: read errno=%d\n", err);
+ 		return;
+@@ -287,15 +360,12 @@ sweet_a71_charge_set(unsigned ma)
+ 		err = a71_i2c_write(42, 43, 0x3d, 0x18, (uint8_t)((r0 & 0xf0) | 3));
+ 		printf("SWEET CHARGE: mode %02x -> charge errno=%d\n", r0, err);
+ 	}
+-	const uint8_t n2 = (uint8_t)((r2 & 0x80) | (((in - 125) / 25 + 3) & 0x7f));
+ 	const uint8_t n7 = (uint8_t)((r7 & 0xc0) | ((bat / 50 - 1) & 0x3f));
+-	if (n2 == r2 && n7 == r7) {
++	if (n7 == r7) {
+ 		return;
+ 	}
+-	err = a71_i2c_write(42, 43, 0x3d, 0x1a, n2);
+-	err = err ? err : a71_i2c_write(42, 43, 0x3d, 0x1f, n7);
+-	printf("SWEET CHARGE: input %u mA, battery %u mA: 0x1a %02x->%02x 0x1f %02x->%02x errno=%d\n",
+-	    in, bat, r2, n2, r7, n7, err);
++	err = a71_i2c_write(42, 43, 0x3d, 0x1f, n7);
++	printf("SWEET CHARGE: battery at most %u mA: 0x1f %02x->%02x errno=%d\n", bat, r7, n7, err);
+ }
+ 
+ /* 0203: status registers, printed when they change: which of them tells a cable from none. */
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index df86dac..d5eb19e 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -22,6 +22,7 @@ extern "C" void sweet_a71_charger_log(void);
+ extern "C" int sweet_a71_cable_in(void);
+ extern "C" void sweet_a71_charger_watch(void);
+ extern "C" void sweet_a71_charge_set(unsigned ma);
++extern "C" void sweet_a71_charge_track(unsigned max_ma, int cable);
+ 
+ /*
+  * Last published state of charge and charge current (positive = charging), for the framebuffer's on-screen
+@@ -386,11 +387,12 @@ SweetBattery::poll(void)
+ 		const int cable = sweet_a71_cable_in();
+ 		const bool charging = ma > 15;
+ 		const bool external = cable < 0 ? charging : cable != 0;
+-		static unsigned charge_ma = 1000, charge_read;	/* 0204: 1000 unless sweetcharge=N (0: leave alone) */
++		static unsigned charge_ma = 1500, charge_read;	/* 2159: up to 1500 unless sweetcharge=N (0: leave alone) */
+ 		if (!charge_read) {
+ 			charge_read = 1;
+ 			(void)PE_parse_boot_argn("sweetcharge", &charge_ma, sizeof(charge_ma));
+ 		}
++		sweet_a71_charge_track(charge_ma, cable);
+ 		if (charge_ma && external && fPolls % 12 == 0) {
+ 			sweet_a71_charge_set(charge_ma);    /* again each minute: a replug can reset it */
+ 		}

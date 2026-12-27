@@ -1,0 +1,32 @@
+2160: GPU buffers do not search all memory again for each smaller size.
+
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+index 3f1c32d..7a2f424 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+@@ -141,18 +141,21 @@ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
+      * whole span table), so larger objects try one contiguous run first and fall back to scattered pages unless the
+      * caller demanded contiguity. */
+     IOReturn status=kIOReturnUnsupported;
+-    /* 0146: a failed contiguous try scans the whole free list (0135: ~20 ms of a 22 ms BoAlloc). After one fails, objects at least
+-     * that large go straight to scattered pages for a second; the pool still serves first inside allocate(). */
++    /* 0146: a failed contiguous try scans the whole free list (0135: ~20 ms of a 22 ms BoAlloc).
++     * 2160: after one fails no size tries again for 30 s. Only objects at least as large were held back, for one second, so
++     * once memory was fragmented each smaller buffer scanned all 254000 pages twice again (17 of them in one visit to the App
++     * Library, down to 56 pages, none found). The pool still serves first inside allocate(); the rest get scattered pages,
++     * which is what every one of those got in the end. */
+     static uint64_t contiguous_failed_bytes=UINT64_MAX,contiguous_failed_at=0;
+     uint64_t now=mach_absolute_time(),since_ns=0;
+     absolutetime_to_nanoseconds(now-contiguous_failed_at,&since_ns);
+-    if(since_ns>=NSEC_PER_SEC)contiguous_failed_bytes=UINT64_MAX;
++    if(since_ns>=30*NSEC_PER_SEC)contiguous_failed_bytes=UINT64_MAX;
+     const bool prefer_contiguous=request->contiguous==0 && request->bytes>=NativeAdrenoClientContiguousFirstBytes &&
+         request->bytes<contiguous_failed_bytes;
+     if(prefer_contiguous) {
+         status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t(1)<<NativeAdrenoAbiMaxBoBytesShift),true);
+         if(status && !entry->memory.quarantined() && entry->memory.release()==kIOReturnSuccess)status=kIOReturnUnsupported;
+-        if(status) {contiguous_failed_bytes=request->bytes;contiguous_failed_at=now;}
++        if(status) {contiguous_failed_bytes=0;contiguous_failed_at=now;}
+     }
+     if(status)
+         status=entry->memory.allocate((size_t)request->bytes,output_bits_,request->contiguous!=0,(size_t(1)<<NativeAdrenoAbiMaxBoBytesShift),true);
