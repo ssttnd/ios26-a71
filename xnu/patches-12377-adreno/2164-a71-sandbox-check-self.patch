@@ -1,0 +1,60 @@
+2164: a process with a sandbox profile that asks whether it is sandboxed hears yes.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 1418ded..f169705 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -641,6 +641,44 @@ sweet_sbcont_required(struct proc *p)
+ 	return yes;
+ }
+ 
++/*
++ * 2164: op 2, sandbox_check: { result, pid, operation, filter, ... }; the caller reads "denied" (or, without an operation,
++ * "is sandboxed") from *result, which nothing here ever wrote. wifip2pd refuses to run unless it is in its sandbox, and
++ * launchd started it again every ten seconds. A process that asks that about itself and whose entitlements name a
++ * profile hears yes; operations stay allowed. sweetsbself=0: as before.
++ */
++static TUNABLE(int, sweet_sbself_on, "sweetsbself", 1);
++static int
++sweet_sandbox_check(struct proc *p, user_addr_t arg)
++{
++	uint64_t a[3];
++	if (!sweet_sbself_on || copyin(arg, a, sizeof(a)) != 0 || a[0] == 0 || a[2] != 0 || (pid_t)a[1] != proc_pid(p)) {
++		return 0;
++	}
++	if (!IOTaskHasEntitlementAsBooleanOrObject(current_task(), "com.apple.private.sandbox.profile:embedded") &&
++	    !IOTaskHasEntitlementAsBooleanOrObject(current_task(), "com.apple.private.sandbox.profile") &&
++	    !IOTaskHasEntitlementAsBooleanOrObject(current_task(), "seatbelt-profiles")) {
++		static int without;
++		if (without < 24) {
++			without++;
++			char who[32];
++			proc_name(proc_pid(p), who, sizeof(who));
++			printf("SWEET Sandbox: %s[%d] asks whether it is sandboxed: names no profile\n", who, proc_pid(p));
++		}
++		return 0;
++	}
++	const uint64_t yes = 1;
++	int error = copyout(&yes, (user_addr_t)a[0], sizeof(yes));
++	static int logged;
++	if (logged < 24) {
++		logged++;
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: %s[%d] asks whether it is sandboxed: yes\n", name, proc_pid(p));
++	}
++	return error;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -651,6 +689,8 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d (0x%x)\n", name, call, call);
+ 	}
+ 	switch (call) {
++	case 2:         /* sandbox_check */
++		return sweet_sandbox_check(p, arg);
+ 	case SWEET_SBX_OP_EXT_ISSUE:
+ 		return sweet_sandbox_extension_issue(p, arg);
+ 	case SWEET_SBX_OP_EXT_CONSUME:

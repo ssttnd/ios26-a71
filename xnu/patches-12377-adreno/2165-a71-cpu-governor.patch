@@ -1,0 +1,225 @@
+2165: CPU speed by load while the display is on and nothing on it moves.
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 1c28151..b57c4b4 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -679,6 +679,8 @@ touch_checksum(const uint8_t *buf, unsigned len)
+ static void
+ touch_report(uint32_t mask, const int *x, const int *y)
+ {
++	extern void sweet_cpufreq_hint(void);   /* SweetCPU.cpp, 2165 */
++	sweet_cpufreq_hint();
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+ 		if (mask & bit) {
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 404d06f..54f5bd3 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -223,13 +223,136 @@ sweet_cpu_measure_khz(void)
+  * voltage. There is no deeper idle state than WFI here, and at the top row the phone drew all a USB port gives with
+  * its screen dark.
+  */
++extern "C" void sweet_cpufreq_low(int low);
+ static volatile uint32_t *sweet_osm_regs[3];
+ static uint32_t sweet_osm_best[3], sweet_osm_calm[3];
+ 
+-extern "C" void sweet_cpufreq_low(int low);
++/*
++ * 2165: and while the display is on but nothing on it moves, each group runs at the lowest row that carries its load.
++ * Everything stays at the top row for half a second after a touch or a frame, so what the eye follows is not slowed.
++ * After the governor of ios-hakios' davinci port (the same chip; its phone draws 2208 MHz while the interface moves,
++ * 1100-1200 while it is still). sweetgov=0: the top row all the time, as before.
++ */
++static uint32_t sweet_osm_khz[3][SWEET_OSM_LUT_MAX];
++static volatile uint64_t sweet_gov_hint_at;
++static volatile uint32_t sweet_gov_calm, sweet_gov_dark;
++extern "C" uint64_t sweet_cpu_idle_mach(int cpu);       /* osfmk/kern/task.c */
++
++static void
++sweet_gov_top(void)
++{
++	sweet_gov_calm = 0;
++	for (unsigned d = 0; d < 3; d++) {
++		if (sweet_osm_regs[d] != NULL) {
++			sweet_osm_regs[d][SWEET_OSM_PERF_STATE / 4] = sweet_osm_best[d];
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++/* a touch or a frame */
++extern "C" void sweet_cpufreq_hint(void);
++extern "C" void
++sweet_cpufreq_hint(void)
++{
++	sweet_gov_hint_at = mach_absolute_time();
++	__builtin_arm_dmb(DMB_ISH);
++	if (sweet_gov_calm && !sweet_gov_dark) {
++		sweet_gov_top();
++	}
++}
++
++/* the lowest row of domain d that has this speed */
++static uint32_t
++sweet_gov_row(unsigned d, uint64_t khz)
++{
++	for (uint32_t r = sweet_osm_calm[d]; r < sweet_osm_best[d]; r++) {
++		if (sweet_osm_khz[d][r] >= khz) {
++			return r;
++		}
++	}
++	return sweet_osm_best[d];
++}
++
++static void
++sweet_gov_thread(void *arg __unused, wait_result_t w __unused)
++{
++	uint64_t idle0[8] = {0}, at0 = 0, half = 0, said = 0, low_time = 0, looks = 0;
++	uint32_t down[2] = {0, 0};
++	nanoseconds_to_absolutetime(500000000ULL, &half);
++	for (;;) {
++		IOSleep(sweet_gov_dark ? 500 : 20);
++		if (sweet_gov_dark) {
++			at0 = 0;
++			continue;
++		}
++		const uint64_t now = mach_absolute_time(), hint = sweet_gov_hint_at;
++		uint64_t idle[8];
++		for (int c = 0; c < 8; c++) {
++			idle[c] = sweet_cpu_idle_mach(c);
++		}
++		const uint64_t span = now - at0;
++		looks++;
++		if (at0 != 0 && now - hint > half) {
++			uint32_t row[2];
++			for (unsigned d = 0; d < 2; d++) {
++				uint64_t busy = 0;
++				for (int c = d ? 6 : 0; c < (d ? 8 : 6); c++) {
++					const uint64_t i = idle[c] - idle0[c];
++					const uint64_t b = i >= span ? 0 : (span - i) * 100 / span;
++					busy = b > busy ? b : busy;
++				}
++				uint32_t is = sweet_osm_regs[d][SWEET_OSM_PERF_STATE / 4];
++				if (is > sweet_osm_best[d]) {
++					is = sweet_osm_best[d];
++				}
++				row[d] = busy >= 80 ? sweet_osm_best[d] : sweet_gov_row(d, (uint64_t)sweet_osm_khz[d][is] * busy * 3 / 200);
++				if (row[d] >= is) {
++					down[d] = 0;
++				} else if (++down[d] < 4) {
++					row[d] = is;            /* down only after 80 ms */
++				}
++			}
++			sweet_gov_calm = 1;
++			sweet_osm_regs[0][SWEET_OSM_PERF_STATE / 4] = row[0];
++			sweet_osm_regs[1][SWEET_OSM_PERF_STATE / 4] = row[1];
++			if (sweet_osm_regs[2] != NULL) {
++				/* the L3 follows the faster group */
++				const uint32_t a = sweet_osm_khz[0][row[0]], b = sweet_osm_khz[1][row[1]];
++				sweet_osm_regs[2][SWEET_OSM_PERF_STATE / 4] = row[0] == sweet_osm_best[0] || row[1] == sweet_osm_best[1] ?
++				    sweet_osm_best[2] : sweet_gov_row(2, (a > b ? a : b) * 3 / 4);
++			}
++			__builtin_arm_dsb(DSB_SY);
++			if (sweet_gov_hint_at != hint) {
++				sweet_gov_top();        /* a touch or a frame came meanwhile */
++			} else if (row[1] == sweet_osm_calm[1]) {
++				low_time++;
++			}
++			if (sweet_gov_dark) {
++				sweet_cpufreq_low(1);
++			}
++		} else if (sweet_gov_calm) {
++			sweet_gov_top();
++		}
++		for (int c = 0; c < 8; c++) {
++			idle0[c] = idle[c];
++		}
++		at0 = now;
++		if (looks - said >= 3000) {
++			IOLog("SWEET CPUFREQ: big cores at their lowest voltage %llu of the last 3000 looks\n", low_time);
++			said = looks;
++			low_time = 0;
++		}
++	}
++}
++
+ extern "C" void
+ sweet_cpufreq_low(int low)
+ {
++	sweet_gov_dark = low != 0;
++	if (!low) {
++		sweet_gov_hint_at = mach_absolute_time();
++	}
+ 	for (unsigned d = 0; d < 3; d++) {
+ 		if (sweet_osm_regs[d] != NULL) {
+ 			sweet_osm_regs[d][SWEET_OSM_PERF_STATE / 4] = low ? sweet_osm_calm[d] : sweet_osm_best[d];
+@@ -294,6 +417,9 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 		if (domain < 3) {
+ 			sweet_osm_best[domain] = best;
+ 			sweet_osm_calm[domain] = calm;
++			for (unsigned i = 0; i < rows; i++) {
++				sweet_osm_khz[domain][i] = khz[i];
++			}
+ 			sweet_osm_regs[domain] = osm;
+ 		}
+ 		IOLog("SWEET CPUFREQ: domain %u with the display off: lut %u = %u kHz\n", domain, calm, khz[calm]);
+@@ -327,6 +453,14 @@ sweet_cpufreq_start(const ml_topology_info_t *topology)
+ 	int l3 = 1;
+ 	PE_parse_boot_argn("sweetl3", &l3, sizeof(l3));
+ 	sweet_cpufreq_domain(topology, 2, 0x18321000ULL, 0, l3 ? mode : 0);
++	int gov = 1;
++	PE_parse_boot_argn("sweetgov", &gov, sizeof(gov));
++	thread_t thread;
++	if (gov && sweet_osm_regs[0] != NULL && sweet_osm_regs[1] != NULL && topology->num_cpus == 8 &&
++	    kernel_thread_start(sweet_gov_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		IOLog("SWEET CPUFREQ: speed by load while nothing moves\n");
++	}
+ }
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 804b309..8378973 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -60,6 +60,7 @@ sweet_bootlog_keep(void)
+ extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void sweet_cpufreq_low(int low);     /* SweetCPU.cpp, 2163 */
++extern "C" void sweet_cpufreq_hint(void);       /* 2165 */
+ extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
+ #include "../../../bsd/dev/sweet_board.h"
+ #include "../../../bsd/dev/sweet_spmi.h"
+@@ -4167,6 +4168,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBSwapEnd: {
++		sweet_cpufreq_hint();
+ 		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 		/*
+ 		 * iOS 18 IOMobileFramebuffer sends a 0x514 byte record (client+0x18) whose fields sit 0x48 bytes later than
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 3bbd176..7e8a4e6 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -10931,3 +10931,18 @@ task_set_ast_synthesize_async_fault_mach_exception(task_t task)
+ 
+ 	task_unlock(task);
+ }
++
++/* 2165: how long this CPU has been idle since boot, in absolute time units; SweetCPU.cpp's governor takes differences */
++uint64_t sweet_cpu_idle_mach(int cpu);
++uint64_t
++sweet_cpu_idle_mach(int cpu)
++{
++	processor_t p = cpu_to_processor(cpu);
++	struct recount_usage usage;
++	uint64_t idle = 0;
++	if (p == PROCESSOR_NULL) {
++		return 0;
++	}
++	recount_processor_usage(&p->pr_recount, &usage, &idle);
++	return idle;
++}
