@@ -5,7 +5,8 @@
 
 Takes ProgressUI's apple-logo@2x~iphone.png (Apple's "CgBI" PNG: raw deflate, premultiplied BGRA), scales it to the
 size backboardd shows it at (3x points on a 1125 px wide surface, 1080 px panel) and packs it as "SWLG", u16 width,
-u16 height, (count, value) pairs. The output holds Apple's artwork: keep it out of git (build/ is ignored).
+u16 height, then runs of 16 grey levels: level << 4 | count, count 15 meaning 15 + the next byte. It has to stay small:
+with a device tree of more than 0x4c000 bytes iOS does not start (2026-12-28: every entitlement unreadable). The output holds Apple's artwork: keep it out of git (build/ is ignored).
 """
 import os
 import struct
@@ -59,13 +60,13 @@ def main():
     im = decode(HFS(sys.argv[1]).readfile(PNG))
     size = (round(im.width * SCALE), round(im.height * SCALE))
     im = im.resize(size, Image.LANCZOS)
-    px, runs = im.tobytes(), bytearray()
+    px, runs = bytes((v + 8) // 17 for v in im.tobytes()), bytearray()
     i = 0
     while i < len(px):
         n = 1
-        while n < 255 and i + n < len(px) and px[i + n] == px[i]:
+        while n < 15 + 255 and i + n < len(px) and px[i + n] == px[i]:
             n += 1
-        runs += bytes((n, px[i]))
+        runs += bytes((px[i] << 4 | n,)) if n < 15 else bytes((px[i] << 4 | 15, n - 15))
         i += n
     blob = b"SWLG" + struct.pack("<HH", *size) + bytes(runs)
     blob += bytes(-len(blob) % 4)
