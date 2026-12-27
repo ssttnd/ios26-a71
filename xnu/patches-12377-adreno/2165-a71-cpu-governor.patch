@@ -14,10 +14,10 @@ index 1c28151..b57c4b4 100644
  		uint32_t bit = 1u << id;
  		if (mask & bit) {
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index 404d06f..54f5bd3 100644
+index 404d06f..85f0712 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -223,13 +223,136 @@ sweet_cpu_measure_khz(void)
+@@ -223,13 +223,153 @@ sweet_cpu_measure_khz(void)
   * voltage. There is no deeper idle state than WFI here, and at the top row the phone drew all a USB port gives with
   * its screen dark.
   */
@@ -58,6 +58,23 @@ index 404d06f..54f5bd3 100644
 +	__builtin_arm_dmb(DMB_ISH);
 +	if (sweet_gov_calm && !sweet_gov_dark) {
 +		sweet_gov_top();
++	}
++}
++
++/* a frame: movement when the one before it came at most 60 ms ago (the Clock icon's hand alone draws ten a second) */
++extern "C" void sweet_cpufreq_frame(void);
++extern "C" void
++sweet_cpufreq_frame(void)
++{
++	static uint64_t last, gap;
++	const uint64_t now = mach_absolute_time();
++	if (gap == 0) {
++		nanoseconds_to_absolutetime(60000000ULL, &gap);
++	}
++	const bool moving = now - last < gap;
++	last = now;
++	if (moving) {
++		sweet_cpufreq_hint();
 +	}
 +}
 +
@@ -155,7 +172,7 @@ index 404d06f..54f5bd3 100644
  	for (unsigned d = 0; d < 3; d++) {
  		if (sweet_osm_regs[d] != NULL) {
  			sweet_osm_regs[d][SWEET_OSM_PERF_STATE / 4] = low ? sweet_osm_calm[d] : sweet_osm_best[d];
-@@ -294,6 +417,9 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+@@ -294,6 +434,9 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
  		if (domain < 3) {
  			sweet_osm_best[domain] = best;
  			sweet_osm_calm[domain] = calm;
@@ -165,7 +182,7 @@ index 404d06f..54f5bd3 100644
  			sweet_osm_regs[domain] = osm;
  		}
  		IOLog("SWEET CPUFREQ: domain %u with the display off: lut %u = %u kHz\n", domain, calm, khz[calm]);
-@@ -327,6 +453,14 @@ sweet_cpufreq_start(const ml_topology_info_t *topology)
+@@ -327,6 +470,14 @@ sweet_cpufreq_start(const ml_topology_info_t *topology)
  	int l3 = 1;
  	PE_parse_boot_argn("sweetl3", &l3, sizeof(l3));
  	sweet_cpufreq_domain(topology, 2, 0x18321000ULL, 0, l3 ? mode : 0);
@@ -181,14 +198,14 @@ index 404d06f..54f5bd3 100644
  
  /*
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 804b309..8378973 100644
+index 804b309..d187747 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -60,6 +60,7 @@ sweet_bootlog_keep(void)
  extern "C" void (*sweet_fb_panic_hook)(void);   /* osfmk/console/serial_console.c */
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern "C" void sweet_cpufreq_low(int low);     /* SweetCPU.cpp, 2163 */
-+extern "C" void sweet_cpufreq_hint(void);       /* 2165 */
++extern "C" void sweet_cpufreq_frame(void);      /* 2165 */
  extern "C" void sweet_busy_init(void);          /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */
  #include "../../../bsd/dev/sweet_board.h"
  #include "../../../bsd/dev/sweet_spmi.h"
@@ -196,7 +213,7 @@ index 804b309..8378973 100644
  		outCount = 1;
  		break;
  	case kSweetFBSwapEnd: {
-+		sweet_cpufreq_hint();
++		sweet_cpufreq_frame();
  		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
  		/*
  		 * iOS 18 IOMobileFramebuffer sends a 0x514 byte record (client+0x18) whose fields sit 0x48 bytes later than

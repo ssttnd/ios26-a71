@@ -104,6 +104,294 @@ static void IInstall(void) {
     }
 }
 
+// ---- Smoothness -------------------------------------------------------------------------------------------------
+// What SpringBoard does for nothing during swipes, found and measured on the Xiaomi Mi 9T (the same SM7150) by the
+// davinci port of HakiOS (userland/src/inject_sb.c, docs/PORTING-NOTES.md; APSL 2.0); our own code after it.
+// Preference Smooth is a mask, default all:
+//   1  display links that prefer less than 60 a second although they may run at 60 or more go at the panel's rate
+//      (AnimationKit's spring link asks 20..120 preferring 30: a page then settles at 30 frames a second);
+//   2  pages out of view, their icons and widgets stay "visible" while the home screen is, so a swipe does not take
+//      every widget's controller down and make it again; the App Library stays prewarmed once it was;
+//   4  the App Library's pods are not updated while the library is off screen, and catch up as it comes into view;
+//   8  widget host updates that change nothing are left out;
+//   16 the home screen is not hidden and shown again around Control Center.
+static long ISmooth = 31;
+
+static BOOL ISameTypes(const char *a, const char *b) {      // alike but for the offsets the compiler chooses
+    if (!a || !b) return NO;
+    for (;; a++, b++) {
+        while (*a >= '0' && *a <= '9') a++;
+        while (*b >= '0' && *b <= '9') b++;
+        if (*a != *b) return NO;
+        if (!*a) return YES;
+    }
+}
+
+static Method IFind(NSString *cls, NSString *sel, BOOL meta, const char *types) {
+    Class c = NSClassFromString(cls);
+    if (c && meta) c = object_getClass(c);
+    Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(sel)) : NULL;
+    if (m && ISameTypes(method_getTypeEncoding(m), types)) return m;
+    ILOG("smooth: %@ %@: %s", cls, sel, m ? method_getTypeEncoding(m) : "not found");
+    return NULL;
+}
+
+typedef struct { float minimum, maximum, preferred; } IRateRange;
+static char IFullRateKey;
+
+static void ISmoothLinks(void) {
+    Method made = IFind(@"CADisplayLink", @"displayLinkWithTarget:selector:", YES, "@32@0:8@16:24");
+    Method fps = IFind(@"CADisplayLink", @"setPreferredFramesPerSecond:", NO, "v24@0:8q16");
+    Method range = IFind(@"CADisplayLink", @"setPreferredFrameRateRange:", NO, "v28@0:8{CAFrameRateRange=fff}16");
+    if (!made || !fps || !range) return;
+    static id (*oMade)(id, SEL, id, SEL);
+    static void (*oFps)(id, SEL, long);
+    static void (*oRange)(id, SEL, IRateRange);
+    oMade = (void *)method_getImplementation(made);
+    oFps = (void *)method_getImplementation(fps);
+    oRange = (void *)method_getImplementation(range);
+    SEL sMade = method_getName(made), sFps = method_getName(fps), sRange = method_getName(range);
+    method_setImplementation(made, imp_implementationWithBlock(^id(id self, id target, SEL action) {
+        id link = oMade(self, sMade, target, action);
+        if (link && target && strcmp(object_getClassName(target), "UIViewInProcessAnimationManager") == 0)
+            objc_setAssociatedObject(link, &IFullRateKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return link;
+    }));
+    method_setImplementation(fps, imp_implementationWithBlock(^(id self, long n) {
+        oFps(self, sFps, objc_getAssociatedObject(self, &IFullRateKey) ? 0 : n);
+    }));
+    method_setImplementation(range, imp_implementationWithBlock(^(id self, IRateRange r) {
+        BOOL slow = r.preferred > 0 && r.preferred < 60 && (r.maximum == 0 || r.maximum >= 60);
+        if (slow || objc_getAssociatedObject(self, &IFullRateKey)) r = (IRateRange){ 0, 0, 0 };
+        oRange(self, sRange, r);
+    }));
+    ILOG("smooth: display links at the panel's rate");
+}
+
+// SBHContentVisibility: 0 visible, 1 obscured, 2 hidden, 3 visible while transitioning
+static long IFolderVisibility = -1;
+static BOOL ILibraryWarm;
+
+static void ISmoothPages(void) {
+    Method update = IFind(@"SBFolderView", @"updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:", YES, "v36@0:8B16q20@28");
+    if (!update) update = IFind(@"SBFolderView", @"updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:", YES, "v36@0:8B16Q20@28");
+    Method list = IFind(@"SBIconListView", @"setContentVisibility:", NO, "v24@0:8Q16");
+    if (!list) list = IFind(@"SBIconListView", @"setContentVisibility:", NO, "v24@0:8q16");
+    Method icon = IFind(@"SBIconView", @"setContentVisibility:", NO, "v24@0:8Q16");
+    if (!icon) icon = IFind(@"SBIconView", @"setContentVisibility:", NO, "v24@0:8q16");
+    Class iconClass = NSClassFromString(@"SBIconView");
+    if (!list || !icon || !update) return;
+    static void (*oUpdate)(id, SEL, BOOL, long, id);
+    static void (*oList)(id, SEL, long);
+    static void (*oIcon)(id, SEL, long);
+    oUpdate = (void *)method_getImplementation(update);
+    oList = (void *)method_getImplementation(list);
+    oIcon = (void *)method_getImplementation(icon);
+    SEL sUpdate = method_getName(update), sVis = method_getName(list);
+    method_setImplementation(update, imp_implementationWithBlock(^(id self, BOOL prefetch, long visibility, id context) {
+        long saved = IFolderVisibility;
+        IFolderVisibility = visibility;
+        oUpdate(self, sUpdate, prefetch, visibility, context);
+        IFolderVisibility = saved;
+    }));
+    method_setImplementation(list, imp_implementationWithBlock(^(id self, long v) {
+        oList(self, sVis, IFolderVisibility == 0 && (v == 1 || v == 2) ? 0 : v);
+    }));
+    method_setImplementation(icon, imp_implementationWithBlock(^(id self, long v) {
+        if ((IFolderVisibility == 0 && (v == 1 || v == 2)) || (v == 3 && object_getClass(self) == iconClass)) v = 0;
+        oIcon(self, sVis, v);
+    }));
+    SEL sGet = NSSelectorFromString(@"contentVisibility");
+    Method upd = IFind(@"SBIconListView", @"updateIconViewVisibility", NO, "v16@0:8");
+    if (upd && [NSClassFromString(@"SBIconListView") instancesRespondToSelector:sGet]) {
+        static void (*oUpd)(id, SEL);
+        oUpd = (void *)method_getImplementation(upd);
+        SEL sUpd = method_getName(upd);
+        method_setImplementation(upd, imp_implementationWithBlock(^(id self) {
+            long saved = IFolderVisibility;
+            IFolderVisibility = ((long (*)(id, SEL))objc_msgSend)(self, sGet);
+            oUpd(self, sUpd);
+            IFolderVisibility = saved;
+        }));
+    }
+    // a widget's icon on a page out of view is paused, which counts as obscured and takes its controller down
+    Method eff = class_getInstanceMethod(iconClass, NSSelectorFromString(@"effectiveContentVisibility"));
+    SEL sCtl = NSSelectorFromString(@"customIconImageViewController");
+    if (eff && [iconClass instancesRespondToSelector:sCtl] && [iconClass instancesRespondToSelector:sGet]) {
+        static long (*oEff)(id, SEL);
+        oEff = (void *)method_getImplementation(eff);
+        SEL sEff = method_getName(eff);
+        method_setImplementation(eff, imp_implementationWithBlock(^long(id self) {
+            long v = oEff(self, sEff);
+            if (v == 1 && object_getClass(self) == iconClass && ((id (*)(id, SEL))objc_msgSend)(self, sCtl) != nil &&
+                ((long (*)(id, SEL))objc_msgSend)(self, sGet) == 0) v = 0;
+            return v;
+        }));
+    }
+    Method warm = IFind(@"SBHLibraryViewController", @"setShouldPrewarmContent:", NO, "v20@0:8B16");
+    if (warm) {
+        static void (*oWarm)(id, SEL, BOOL);
+        oWarm = (void *)method_getImplementation(warm);
+        SEL sWarm = method_getName(warm);
+        method_setImplementation(warm, imp_implementationWithBlock(^(id self, BOOL on) {
+            if (!on && ILibraryWarm) return;
+            ILibraryWarm = ILibraryWarm || on;
+            oWarm(self, sWarm, on);
+        }));
+    }
+    ILOG("smooth: pages keep their visibility");
+}
+
+@interface A71PodCall : NSObject
+@property long cells;
+@property unsigned order;
+@property (strong) id visible, prefetched;
+@end
+@implementation A71PodCall
+@end
+
+static NSMapTable *IPodCalls;       // pod list (weak) -> its last update left out
+static unsigned IPodOrder, IPodDeferred;
+static char IPodSeenKey;
+static void (*IPodOriginal)(id, SEL, long, id, id);
+static SEL IPodSel;
+
+static BOOL IOnScreen(UIView *v) {      // NO only when it is in a window and wholly to the left or right of it
+    UIWindow *w = v.window;
+    if (!w || v.bounds.size.width <= 0) return YES;
+    CGRect r = [v convertRect:v.bounds toView:nil], s = w.bounds;
+    return CGRectGetMinX(r) < CGRectGetMaxX(s) && CGRectGetMaxX(r) > CGRectGetMinX(s);
+}
+
+static void IPodReplay(void) {
+    if (!IPodCalls.count) return;
+    NSMutableArray *lists = [NSMutableArray new];
+    for (UIView *l in IPodCalls.keyEnumerator) if (IOnScreen(l)) [lists addObject:l];
+    [lists sortUsingComparator:^NSComparisonResult(id a, id b) {
+        unsigned x = [[IPodCalls objectForKey:a] order], y = [[IPodCalls objectForKey:b] order];
+        return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
+    }];
+    for (UIView *l in lists) {
+        A71PodCall *c = [IPodCalls objectForKey:l];
+        [IPodCalls removeObjectForKey:l];
+        if (c) IPodOriginal(l, IPodSel, c.cells, c.visible, c.prefetched);
+    }
+}
+
+static BOOL IAfter(NSString *cls, NSString *sel, const char *types, int kind) {     // IPodReplay after the original
+    Method m = IFind(cls, sel, NO, types);
+    if (!m) return NO;
+    IMP old = method_getImplementation(m);
+    SEL s = method_getName(m);
+    id block = kind == 0 ? (id)^(id self, long v) { ((void (*)(id, SEL, long))old)(self, s, v); IPodReplay(); }
+             : kind == 1 ? (id)^(id self, BOOL v) { ((void (*)(id, SEL, BOOL))old)(self, s, v); IPodReplay(); }
+             : (id)^(id self, id v) { ((void (*)(id, SEL, id))old)(self, s, v); IPodReplay(); };
+    method_setImplementation(m, imp_implementationWithBlock(block));
+    return YES;
+}
+
+static void ISmoothLibrary(void) {
+    NSString *set = @"setCellVisibility:visibleGridCellIndexes:prefetchedGridCellIndexes:";
+    Method cells = IFind(@"SBHLibraryCategoryPodIconListView", set, NO, "v40@0:8q16@24@32");
+    if (!cells) cells = IFind(@"SBHLibraryCategoryPodIconListView", set, NO, "v40@0:8Q16@24@32");
+    if (!cells) return;
+    // without the page change nothing would ever run what was left out
+    if (!IAfter(@"SBRootFolderView", @"_currentPageIndexDidChangeFromPageIndex:", "v24@0:8q16", 0)) return;
+    IAfter(@"SBFolderView", @"scrollViewDidScroll:", "v24@0:8@16", 2);
+    IAfter(@"SBHLibraryViewController", @"setContentVisibility:", "v24@0:8Q16", 0);
+    IAfter(@"SBHLibraryViewController", @"setShouldPrewarmContent:", "v20@0:8B16", 1);
+    IPodCalls = [NSMapTable weakToStrongObjectsMapTable];
+    IPodSel = NSSelectorFromString(set);
+    IPodOriginal = (void *)method_getImplementation(cells);
+    IMP imp = imp_implementationWithBlock(^(UIView *self, long c, id visible, id prefetched) {
+        if (objc_getAssociatedObject(self, &IPodSeenKey) && !IOnScreen(self)) {
+            A71PodCall *call = [A71PodCall new];
+            call.cells = c;
+            call.visible = visible;
+            call.prefetched = prefetched;
+            call.order = ++IPodOrder;
+            [IPodCalls setObject:call forKey:self];
+            if (++IPodDeferred % 200 == 1) ILOG("smooth: %u library pod updates left out", IPodDeferred);
+            return;
+        }
+        [IPodCalls removeObjectForKey:self];
+        IPodOriginal(self, IPodSel, c, visible, prefetched);
+        objc_setAssociatedObject(self, &IPodSeenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+    Class pod = NSClassFromString(@"SBHLibraryCategoryPodIconListView");
+    if (!class_addMethod(pod, IPodSel, imp, method_getTypeEncoding(cells)))
+        method_setImplementation(class_getInstanceMethod(pod, IPodSel), imp);
+    ILOG("smooth: the library's pods rest while it is off screen");
+}
+
+static unsigned IWidgetCalls, IWidgetSame;
+static void ISameValue(NSString *setter, NSString *getter, BOOL isBool) {
+    NSString *cls = @"CHUISWidgetHostViewController";
+    Method m = IFind(cls, setter, NO, isBool ? "v20@0:8B16" : "v24@0:8Q16");
+    if (!m || !IFind(cls, getter, NO, isBool ? "B16@0:8" : "Q16@0:8")) return;
+    IMP old = method_getImplementation(m);
+    SEL s = method_getName(m), g = NSSelectorFromString(getter);
+    BOOL visibility = [getter isEqualToString:@"visibility"];
+    SEL settings = NSSelectorFromString(@"_visibilitySettings");
+    if (visibility && ![NSClassFromString(cls) instancesRespondToSelector:settings]) return;
+    id block = isBool ? (id)^(id self, BOOL v) {
+        IWidgetCalls++;
+        if (((BOOL (*)(id, SEL))objc_msgSend)(self, g) == v) { IWidgetSame++; return; }
+        ((void (*)(id, SEL, BOOL))old)(self, s, v);
+    } : (id)^(id self, unsigned long v) {
+        if (++IWidgetCalls % 500 == 0) ILOG("smooth: %u of %u widget host updates changed nothing", IWidgetSame, IWidgetCalls);
+        // without settings the getter's 1 does not tell "hidden" from "never set"
+        BOOL known = !visibility || (v >= 1 && v <= 3 && ((id (*)(id, SEL))objc_msgSend)(self, settings) != nil);
+        if (known && ((unsigned long (*)(id, SEL))objc_msgSend)(self, g) == v) { IWidgetSame++; return; }
+        ((void (*)(id, SEL, unsigned long))old)(self, s, v);
+    };
+    method_setImplementation(m, imp_implementationWithBlock(block));
+    ILOG("smooth: %@ only for a new value", setter);
+}
+
+static int IInControlCenter;
+static void ISmoothControlCenter(void) {
+    NSString *cls = @"SBHomeScreenController";
+    Method did = IFind(cls, @"_controlCenterDidPresent:", NO, "v24@0:8@16");
+    Method will = IFind(cls, @"_controlCenterWillDismiss:", NO, "v24@0:8@16");
+    Method add = IFind(cls, @"addIconOcclusionReason:updateVisibleIcons:", NO, "v28@0:8Q16B24");
+    Method rem = IFind(cls, @"removeIconOcclusionReason:updateVisibleIcons:", NO, "v28@0:8Q16B24");
+    if (!did || !will || !add || !rem) return;
+    for (int i = 0; i < 2; i++) {
+        Method m = i ? rem : add;
+        IMP old = method_getImplementation(m);
+        SEL s = method_getName(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self, unsigned long reasons, BOOL update) {
+            if (IInControlCenter > 0 && reasons == 4) return;       // 4 = Control Center
+            ((void (*)(id, SEL, unsigned long, BOOL))old)(self, s, reasons, update);
+        }));
+    }
+    for (int i = 0; i < 2; i++) {
+        Method m = i ? will : did;
+        IMP old = method_getImplementation(m);
+        SEL s = method_getName(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self, id note) {
+            IInControlCenter++;
+            ((void (*)(id, SEL, id))old)(self, s, note);
+            IInControlCenter--;
+        }));
+    }
+    ILOG("smooth: the home screen stays under Control Center");
+}
+
+static void ISmoothInstall(void) {
+    if (ISmooth & 1) ISmoothLinks();
+    if (ISmooth & 2) ISmoothPages();
+    if (ISmooth & 4) ISmoothLibrary();
+    if (ISmooth & 8) {
+        ISameValue(@"setPresentationMode:", @"presentationMode", NO);
+        ISameValue(@"setAnimationsPaused:", @"areAnimationsPaused", YES);
+        ISameValue(@"setContentPaused:", @"isContentPaused", YES);
+        ISameValue(@"setVisibility:", @"visibility", NO);
+    }
+    if (ISmooth & 16) ISmoothControlCenter();
+}
+
 // Permanent pill (preference AlwaysPill, default YES): an iPhone's idle island is the black sensor housing and
 // SpringBoard draws nothing there. Here a black pill in a pass-through window one level below SpringBoard's
 // SystemAperture window, in its scene: the live island grows out of the same frame and covers it.
@@ -228,6 +516,7 @@ __attribute__((constructor)) static void IInit(void) {
         IShapeH = INum(p, @"ShapeHeight", IShapeH);
         IHomeType = (long)INum(p, @"HomeScreenType", IHomeType);
         IIconHandling = (long)INum(p, @"IconVisibility", IIconHandling);
+        ISmooth = (long)INum(p, @"Smooth", ISmooth);
         if (!p[@"RestartStalePosterBoard"] || [p[@"RestartStalePosterBoard"] boolValue]) IRestartStalePosterBoard();
         if (p[@"AlwaysPill"]) IAlwaysPill = [p[@"AlwaysPill"] boolValue];
         ICornerR = INum(p, @"CornerRadius", ICornerR);
@@ -239,6 +528,7 @@ __attribute__((constructor)) static void IInit(void) {
         }
         @try {
             IInstall();
+            ISmoothInstall();
         } @catch (NSException *e) {
             ILOG("install: %@", e);
         }
