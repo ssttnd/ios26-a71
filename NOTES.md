@@ -3876,3 +3876,37 @@ PSCI idle states, a DDR vote that drops when idle.
 (0198, 0240 were missing). watchdogd exits every 10 s because the boot-args switch its monitoring off (status 0,
 harmless). Settled speed before these changes (2158 quiet, swaps a second): widgets page 8-17, pages ~20, Control Center
 12-24, library 8-16. GMEM instead of sysmem: no gain.
+
+## 2026-12-27, afternoon: charging measured, icons in Settings, Weather's real cause
+
+**Charging, measured from the same PC port, iOS, screen off:** before -60...-214 mA; kernel 2163 +21...+140; 2165 with
+wland 0032 (SMEM address looked up once) +59...+136; **2166 (run 52086740620, `build/perf/k2166.img` `df6f867e...19d1`)
++157...+249**. TWRP gives +113...+276 in the same hour. 2166: 3 s after the display goes off MC0/SH0 go from 0x3fff to 3 GB/s
+(1694/1435), the GMU to index 1, the gfx/mx floors to what the bootloader left; back on display on
+("SWEET POWER: display off: memory 0, GPU 0"). `sweetdarkpower=0..3`. With the screen on in use it still discharges
+(-450...-1300 mA).
+
+**Grey icons in Settings = iconservicesagent crashing.** Chain, each step seen on the phone:
+1. The device answered NO to family 1002, CoreImage took its OpenGL path and died on a null `glDisable`.
+   `/var/local/sweet-mtl-families` now has `iconservicesagent 1002 3002` (per process; old file `.a71-1227`).
+2. RenderBox then aborted: "unable to allocate sampler state" for filter 2 (Apple's private bicubic). A618 has none:
+   linear, as for a shader's own sampler (`ios26-sampler-bicubic.patch`, run 52087038573, installed).
+3. CoreImage then asks for stitched libraries; `_MTLDevice` read `-bitCodeHash` (NULL) of our functions.
+   `ios26-stitched-libraries.patch`: Metal stitches with its own function objects, we take the AIR of the result (the way
+   davinci's plug-in works). All CoreImage filters need this (Photos too).
+
+**Icon squares.** Earlier tests that "changed nothing" were void: `/var/local/sweet-skip` is not in the driver at all, and
+iconservicesagent ignores SIGTERM, so it never restarted with the new variables (`build/freshenv.sh` now uses `kill -9` and
+prints both pids). Repeated properly, the squares stay the same with: a barrier before every framebuffer-reading draw,
+`noubwc`, `RB_FUNCTION_POINTERS=0`, `RB_INLINE_LAYERS=0`, `RB_FRAGMENT_WRITES=0` (`RB_UBER_SHADER=0` only in the void round). So the error is a
+deterministic one in some draw. `ios26-draw-dump.patch`: `SWEET_DRAW_DUMP=PROCESS:DIR` in sweet-native-env saves what each draw
+leaves in its attachments, to find the first wrong one.
+
+**Weather, routined, everything with a location: locationd stands still from the first seconds of every boot** (spindump:
+main thread last ran 385 s ago, 19 waits on it in the system). It holds a silo in `ice::Client::start` ->
+`AriHost::RegisterClient(..., 0xffffffff)`: an XPC message to `com.apple.commcenter.ari.rt.xpc` (modem channel) with no time
+limit. CommCenter-noncellular declares that name and never answers without an Apple modem. `tools/a71-launchd-noari.py` takes
+the one name out of the merged launchd.plist, so the lookup fails and the client goes on. Rollback:
+`build/launchd-rollback-1227.payload`. fairplayd (davinci's culprit) is not in our job list at all.
+
+**Refuted:** dasd's `lastModulation` from 1970 (the phone has today's date).
