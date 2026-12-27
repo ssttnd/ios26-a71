@@ -94,6 +94,7 @@ jobs:
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_TEXTURE_LAYOUT_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_BINDING_INDEX_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_PIPELINE_CACHE_PATCH']], check=True)
+              subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_TEXTURE_ARRAYS_PATCH']], check=True)
               # Mesa patch: prepare_mesa applies everything listed from tools/mesa.
               import shutil
               shutil.copy2(os.environ['A71_IR3_SAMPLER_PATCH'],
@@ -142,6 +143,7 @@ jobs:
           A71_TEXTURE_LAYOUT_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-texture-layout.patch
           A71_BINDING_INDEX_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-binding-index.patch
           A71_PIPELINE_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-pipeline-cache.patch
+          A71_TEXTURE_ARRAYS_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-texture-arrays.patch
           A71_MESA_DISK_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-disk-cache.patch
           A71_MESA_BUFFER_TEXTURE_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-freedreno-buffer-texture.patch
           A71_IR3_SAMPLER_PATCH: ${{ github.workspace }}/userspace/native-metal/mesa-ir3-sampler-index.patch

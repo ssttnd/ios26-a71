@@ -1,0 +1,127 @@
+2170: GPU addresses above 4 GiB: 512 MiB for an app, 256 for an extension; Maps and the wallpaper ran out within 128.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 15f575b..db6f89c 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -46,10 +46,10 @@ struct Backend {
+  bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
+  bool wptr_kick=false;   // sweetwptrkick=1 (2002): rewrite CP_RB_WPTR every 20 ms while a fence is slow
+  /* Slot 0 is backboardd's original window. The other clients' addresses come in
+-  * 32 MiB pieces of the same arena; a client's slot is its first piece, which
++  * 128 MiB pieces of the same arena; a client's slot is its first piece, which
+   * also gives it its own queue range, so one client's IOVAs can never collide with another's. */
+- bool slot_open[49]={};
+- unsigned extra_slots=48;
++ bool slot_open[61]={};
++ unsigned extra_slots=60;
+ } backend;
+ /* 0x70000000.. holds the kernel's CP firmware/ring/fence (A618_CP_IOVA): the
+  * 0129 windows overlapped it and every extra BoMap was refused as Busy.
+@@ -62,8 +62,17 @@ struct Backend {
+ /* 2168: 48 pieces of 32 MiB. Twelve owners were not enough: apps in the background and the location prompt keep theirs,
+  * and the wallpaper gallery starts ten poster extensions at once; each was refused and crashed. An app gets 256 MiB while
+  * more than half is free, then 128; an extension or a service 128, then 64; when little is left, what there is, from 32. */
+-enum : uint64_t {ExtraWindowStart=0x10000000,ExtraPieceBytes=0x2000000};
+-enum : unsigned {ExtraPieces=48};
++/* 2170: pieces of 128 MiB again, twelve below the CP range and 48 above 4 GiB. Within 128 MiB Maps could not have its
++ * 1125x2436 multisample depth buffer (VectorKit aborts on a null texture) and the wallpaper stayed black. An app gets
++ * 512 MiB, anything else 256; when little is left, half of that, and then what there is. */
++enum : uint64_t {ExtraWindowStart=0x10000000,ExtraHighStart=0x100000000,ExtraPieceBytes=0x8000000};
++enum : unsigned {ExtraPieces=60,ExtraLowPieces=12};
++/* The address of a client's first piece. Pieces are handed out in aligned runs of 1, 2 or 4, so none crosses the gap. */
++static uint64_t piece_address(unsigned slot)
++{
++ return slot<=ExtraLowPieces?ExtraWindowStart+(uint64_t)(slot-1)*ExtraPieceBytes:
++     ExtraHighStart+(uint64_t)(slot-1-ExtraLowPieces)*ExtraPieceBytes;
++}
+ /* 2138: names added by the boot-arg sweetmtlextra=NAME[,NAME...] (p_comm-style short names). */
+ static char extra_names_arg[160];
+ /* Processes that receive a Metal device besides backboardd. AegirPoster (the
+@@ -359,14 +368,14 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
+  if(!IOUserClient::initWithTask(task,securityID,type,properties))return false;
+  task_=task;slot_=slot;pieces_=pieces;info_=backend.info;
+  if(slot) {
+-  info_.va_start=ExtraWindowStart+(uint64_t)(slot-1)*ExtraPieceBytes;
++  info_.va_start=piece_address(slot);
+   info_.va_size=pieces*ExtraPieceBytes;
+   if(info_.va_start<backend.info.va_start+backend.info.va_size &&
+      backend.info.va_start<info_.va_start+info_.va_size)return false;
+  }
+  core_=new NativeAdrenoUserClient;
+  if(!core_)return false;
+- IOReturn error=core_->open(NativeAdrenoAbiVersion,backend.vm,backend.submit,backend.ring,32,36);
++ IOReturn error=core_->open(NativeAdrenoAbiVersion,backend.vm,backend.submit,backend.ring,36,36);
+  if(!error)error=core_->setScope(slot*NativeAdrenoAbiMaxQueues,info_.va_start,info_.va_size);
+  if(!error)error=core_->attachTimer(&backend.timer);
+  if(!error)error=core_->attachStatus(&backend.status);
+@@ -401,7 +410,7 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+  } else {
+   unsigned free_pieces=0;
+   for(unsigned i=1;i<=backend.extra_slots;++i)free_pieces+=!backend.slot_open[i];
+-  pieces=app_client()?(free_pieces>24?8:4):(free_pieces>16?4:2);
++  pieces=app_client()?(free_pieces>16?4:2):(free_pieces>16?2:1);
+   while(!(slot=find_pieces(pieces)) && pieces>1)pieces/=2;
+   if(!slot || !healthy()) {
+    IOLog("SWEET RENDER: %s refused: no free extra Metal slot\n",name);
+@@ -417,7 +426,7 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+  for(unsigned i=0;i<pieces;++i)backend.slot_open[slot+i]=true;
+  *handler=client;
+  IOLog("SWEET RENDER: %s client connected ABI=%u slot=%u window=%#llx+%#llx\n",name,NativeAdrenoAbiVersion,
+-   slot,slot?ExtraWindowStart+(uint64_t)(slot-1)*ExtraPieceBytes:backend.info.va_start,
++   slot,slot?piece_address(slot):backend.info.va_start,
+    slot?pieces*(uint64_t)ExtraPieceBytes:backend.info.va_size);
+  IOLockUnlock(backend.lock);return kIOReturnSuccess;
+ }
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index af994d6..1b5e800 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -14,9 +14,12 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *
+     const NativeAdrenoRingClock *,int (*)(void *),int (*)(void *,uint32_t,uint32_t *),const NativeAdrenoAbiDeviceInfo *);
+ 
+ namespace {
+-constexpr unsigned PollBudget=100000, TableBytes=0x785000;   /* 2161: 1920 leaf tables + 4 + 1 */
++constexpr unsigned PollBudget=100000, TableBytes=0x138b000;   /* 2170: 4992 leaf tables + 10 + 1 */
+ /* 2161: from 0x10000000, it was 0x40000000. Below it stays unmapped: the GPU keeps its GMEM at 0x100000. */
+-constexpr uint64_t ArenaStart=0x10000000, ArenaBytes=0xf0000000;
++/* 2170: up to 0x280000000. The GPU and its SMMU take 64-bit addresses (the address-mode registers are set, Linux
++ * hands out addresses from 4 GiB on); 36 bits have the same table levels as 32, only a longer first one. */
++constexpr uint64_t ArenaStart=0x10000000, ArenaBytes=0x270000000;
++constexpr unsigned ArenaBits=36;
+ struct BootVm {
+  NativeAdrenoMemory tables,firmware,ring,fence;
+  NativeAdrenoVm vm;
+@@ -138,9 +141,9 @@ extern "C" int sweet_native_adreno_prepare_vm(const a618_smmu_io *hardware,
+       routes.id0,routes.scr0,routes.global_fault,routes.streams_verified,invalidSmr,faulted);
+   return failed("route preflight",(IOReturn)status);
+  }
+- IOReturn error=state.tables.allocate(TableBytes,36,true,8u*1024u*1024u);
++ IOReturn error=state.tables.allocate(TableBytes,36,true,TableBytes);
+  if(error)return failed("table allocation",error);
+- error=NativeAdrenoPrepareSmmuMemory(&state.tables,32,36,ArenaStart,ArenaBytes,0,
++ error=NativeAdrenoPrepareSmmuMemory(&state.tables,ArenaBits,36,ArenaStart,ArenaBytes,0,
+      ArenaBytes/4096,&state.arena,&state.live,&state.visibility);
+  if(error)return failed("table preparation",error);
+  uint32_t wb=0;
+diff --git a/iokit/Kernel/arm/unixnu/ArmSmmu4KContext.c b/iokit/Kernel/arm/unixnu/ArmSmmu4KContext.c
+index 9c4d12e..a88fd9e 100644
+--- a/iokit/Kernel/arm/unixnu/ArmSmmu4KContext.c
++++ b/iokit/Kernel/arm/unixnu/ArmSmmu4KContext.c
+@@ -58,13 +58,14 @@ ArmSmmu4KStatus ArmSmmu4KEncodeContext(const ArmSmmu4KContextConfig *c,
+     v.sctlr=0x1067|(c->stall_on_fault<<7)|(c->continue_after_fault<<8);
+     if(c->profile==1) {
+         if(c->id0!=0x48016605 || c->id2!=0x7511 || !c->lower || c->upper ||
+-            c->lower->input_bits!=32 || c->lower->output_bits!=36 || c->asid!=0x62 ||
++            (c->lower->input_bits!=32 && c->lower->input_bits!=36) || c->lower->output_bits!=36 || c->asid!=0x62 ||
+             c->stall_on_fault || !c->continue_after_fault)return ArmSmmu4KUnsupported;
+         /* Measured0106: EPD1 with unusedTG1 zero, TTBR1zero, CFIEdisabled.
+          * The board polls faults synchronously and never enables unhandled IRQs. */
+         /* 0170: coherent_walk=1 (boot-arg sweetsmmuwalk=1): inner-shareable write-back walks instead of outer non-cacheable ones.
+          * The tables are non-cacheable pages of ours, so the walker cannot see stale CPU lines either way. */
+-        v.tcr=c->coherent_walk?0x803520:0x802020;v.ttbr1=0;v.sctlr=0x1127;
++        v.tcr=(c->coherent_walk?0x803500:0x802000)|(64-c->lower->input_bits); /* 2170: T0SZ */
++        v.ttbr1=0;v.sctlr=0x1127;
+     }
+     v.reserved_zero=0;
+     *out=v;

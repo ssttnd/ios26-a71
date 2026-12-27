@@ -1,0 +1,235 @@
+Arrays of textures: a handle is the number of its binding
+
+Photos' only fragment shader (Tungsten, fragment_main) takes two array<texture, 3>, copies their handles
+into a local and samples the one a counter names. The translator knew one binding per argument and had no
+bytes for a handle, so the pipeline was refused and Photos aborted. The array argument's interface and the
+handle taken out of it at an index follow HakiOS components/metal/tools/mesa/air (MIT).
+
+diff --git a/tools/mesa/air/air_intrinsics.c b/tools/mesa/air/air_intrinsics.c
+index b01a6f6..15bdc0c 100644
+--- a/tools/mesa/air/air_intrinsics.c
++++ b/tools/mesa/air/air_intrinsics.c
+@@ -1648,7 +1648,7 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
+       }
+    }
+ 
+-   nir_tex_instr *q = nir_tex_instr_create(c->nir, lod ? 1 : 0);
++   nir_tex_instr *q = nir_tex_instr_create(c->nir, (lod ? 1 : 0) + (tex->index ? 1 : 0));
+    q->op = op;
+    q->sampler_dim = t->dim;
+    q->is_array = t->is_array;
+@@ -1657,6 +1657,9 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
+    q->sampler_index = 0;
+    if (lod)
+       q->src[0] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
++   if (tex->index)
++      q->src[lod ? 1 : 0] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset,
++                                           .src = nir_src_for_ssa(tex->index) };
+    /* NIR fixes the size of a query's result itself -- txs is two components
+     * for a 2D texture whatever the caller asks one of them for -- so it is
+     * asked here and the component picked afterwards.
+@@ -2073,7 +2076,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+     * exactly six, and the next source anyone adds should not be the one that overflows
+     * this silently.
+     */
+-   nir_tex_src srcs[7];
++   nir_tex_src srcs[8];
+    unsigned nsrc = 0;
+    srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_coord,
+                                  .src = nir_src_for_ssa(coord) };
+@@ -2204,6 +2207,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, read_offset)) };
+    }
+ 
++   if (tex.index) {
++      assert(nsrc < ARRAY_SIZE(srcs));
++      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset,
++                                    .src = nir_src_for_ssa(tex.index) };
++   }
++
+    nir_tex_instr *tex_instr = nir_tex_instr_create(c->nir, nsrc);
+    tex_instr->op = op;
+    tex_instr->sampler_dim = t.dim;
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 8b88c34..d9e090b 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -3175,6 +3175,9 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
+                if (compare_sampler && t->is_shadow &&
+                    t->sampler_index < RWA_MAX_TEXTURES)
+                   compare_sampler[t->sampler_index] = true;
++               /* A71: a texture chosen at run time says nothing about slot 0 */
++               if (nir_tex_instr_src_index(t, nir_tex_src_texture_offset) >= 0)
++                  continue;
+                if (t->is_shadow && binding < RWA_MAX_TEXTURES)
+                   slots[binding].shadow = true;
+             } else if (instr->type == nir_instr_type_intrinsic) {
+diff --git a/tools/mesa/air/air_private.h b/tools/mesa/air/air_private.h
+index 261b7f3..ec6cc38 100644
+--- a/tools/mesa/air/air_private.h
++++ b/tools/mesa/air/air_private.h
+@@ -44,6 +44,9 @@ struct air_ptr {
+    unsigned binding;
+    bool is_image;                    /* a texture the shader writes: an image, not a view */
+    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
++   /* A71: a texture handle chosen at run time out of an array<texture2d<>, N>: the number of its
++    * binding, 32-bit, and .binding is 0. The texture operation takes it as its texture offset. */
++   nir_def *index;
+    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+ };
+ 
+diff --git a/tools/mesa/air/air_to_nir.c b/tools/mesa/air/air_to_nir.c
+index 909d712..a0b606f 100644
+--- a/tools/mesa/air/air_to_nir.c
++++ b/tools/mesa/air/air_to_nir.c
+@@ -103,7 +103,8 @@ val_is_pointerish(const struct air_val *v)
+ static bool
+ same_ptr(const struct air_ptr *a, const struct air_ptr *b)
+ {
+-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image)
++   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
++       a->index != b->index)
+       return false;
+    if (a->offset == b->offset)
+       return true;
+@@ -653,6 +654,21 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
+    case AIR_PTR_NONE:
+       res = nir_imm_zero(&c->b, comps, bits);
+       break;
++   case AIR_PTR_TEXTURE:
++      /* A71: the bytes of an array<texture2d<>, N> argument, which a shader copies into a local
++       * and later takes a handle out of (Photos' fragment_main: memcpy, load i64, inttoptr).
++       * A handle's eight bytes are the number of its binding; translate_cast makes a texture
++       * of that number again. */
++      if (!ptr.is_image && !ptr.index && comps == 1 && !as_bool && (bits == 32 || bits == 64)) {
++         nir_def *number = nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, off, 3), ptr.binding);
++         if (bits == 64)
++            res = nir_pack_64_2x32_split(&c->b, number, nir_imm_int(&c->b, 0));
++         else
++            res = nir_bcsel(&c->b, nir_ieq_imm(&c->b, nir_iand_imm(&c->b, off, 4), 0), number,
++                            nir_imm_int(&c->b, 0));
++         break;
++      }
++      FALLTHROUGH;
+    default:
+       return air_error(c, "instruction: a load through a %s pointer",
+                        ptr.class == AIR_PTR_NONE ? "null" : "texture or sampler"), NULL;
+@@ -1843,8 +1859,16 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          .binding = index,
+          .is_image = write,
+       };
+-      add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+-                   sample || read, write, param, node);
++      /* A71: an array<texture2d<>, N> is N bindings from its index on, each a resource of its own */
++      uint64_t span = 1;
++      int li = md_key(node, "air.location_index");
++      if (li >= 0 && !md_int(node, li + 2, &span))
++         span = 1;
++      if (span < 1 || span > 128)
++         return air_error(c, "interface: an array of %u textures", (unsigned)span);
++      for (unsigned k = 0; k < span; k++)
++         add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + k, 0,
++                      sample || read, write, param, node);
+       c->params[param] = air_val_ptr(c, p);
+       return true;
+    }
+@@ -2402,6 +2426,22 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+    nir_def *x = air_get_ssa(c, in->operands[0]);
+    if (!x)
+       return false;
++   if (in->sub == AIR_CAST_INTTOPTR) {
++      /* A71: the only number that is a pointer here is a texture handle's (air_load_ptr) */
++      const struct air_type *e = dt->kind == AIR_TYPE_POINTER ? dt->elem : NULL;
++      if (!e || e->kind != AIR_TYPE_STRUCT || !e->name ||
++          strncmp(e->name, "struct._texture_", 16) || x->num_components != 1 || x->bit_size != 64)
++         return air_error(c, "instruction: a number made a pointer that is not a texture handle");
++      nir_def *number = nir_unpack_64_2x32_split_x(&c->b, x);
++      struct air_ptr h = { .class = AIR_PTR_TEXTURE, .pointee = e };
++      uint64_t known;
++      if (fold_scalar(c, number, &known))
++         h.binding = (unsigned)known;
++      else
++         h.index = number;
++      air_set(c, &in->base, air_val_ptr(c, h));
++      return true;
++   }
+    unsigned bits = air_nir_bit_size(c, dt);
+    nir_def *res;
+    switch (in->sub) {
+@@ -2884,6 +2924,35 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          air_set(c, &in->base, res);
+          return true;
+       }
++      /* A71: a handle out of an array of textures: its binding, or the number of it */
++      if (p->ptr.class == AIR_PTR_TEXTURE && !p->ptr.is_image && !p->ptr.index &&
++          in->base.type->kind == AIR_TYPE_POINTER) {
++         struct air_ptr h = p->ptr;
++         uint64_t at = 0;
++         h.offset = NULL;
++         h.pointee = in->base.type->elem;
++         if (!p->ptr.offset || fold_scalar(c, p->ptr.offset, &at)) {
++            h.binding += (unsigned)(at / 8);
++         } else {
++            h.index = nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, p->ptr.offset, 3), h.binding);
++            h.binding = 0;
++         }
++         air_set(c, &in->base, air_val_ptr(c, h));
++         return true;
++      }
++      /* A71: eight bytes of a local as two words, the way memcpy wrote them, so that a texture
++       * handle read back is the number that was stored without any 64-bit scratch access */
++      if (p->ptr.class == AIR_PTR_SCRATCH && in->base.type->kind == AIR_TYPE_INT &&
++          in->base.type->bits == 64) {
++         static const struct air_type word = { .kind = AIR_TYPE_INT, .bits = 32 };
++         nir_def *lo = air_load_ptr(c, p->ptr, &word, 4);
++         nir_def *hi = lo ? air_load_ptr(c, air_ptr_add(c, p->ptr, nir_imm_int(&c->b, 4)), &word, 4)
++                          : NULL;
++         if (!hi)
++            return false;
++         air_set(c, &in->base, air_val_ssa(c, nir_pack_64_2x32_split(&c->b, lo, hi)));
++         return true;
++      }
+       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
+       if (!res)
+          return false;
+@@ -2915,9 +2984,18 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          p->elems[0] = sv;
+          return true;
+       }
+-      if (val_is_pointerish(sv))
++      if (val_is_pointerish(sv)) {
++         /* A71: into a field of a local (Photos keeps its parameter cursor in one and never reads
++          * it back). Nothing is written, and nothing can be misread: a pointer loaded from a local
++          * is refused, and only a texture handle's number is ever made a pointer. */
++         if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SCRATCH &&
++             !(sv->kind == AIR_VAL_PTR && sv->ptr.class == AIR_PTR_TEXTURE)) {
++            air_note(c, "a pointer stored into a local is not kept");
++            return true;
++         }
+          return air_error(c, "instruction: a store of a pointer into memory, which this "
+                              "frontend has no address to write");
++      }
+       if (p->kind == AIR_VAL_PTR_SELECT)
+          return air_error(c, "instruction: a store through a chosen pointer, which would "
+                              "have to write both of them");
+@@ -3256,6 +3334,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+             return NULL;
+          }
+       }
++      if (ptr && argv[i]->kind == AIR_VAL_PTR && argv[i]->ptr.index) {
++         air_error(c, "intrinsic: a call passing a texture chosen at run time as argument %u", i);
++         return NULL;
++      }
+       uint64_t const_offset;
+       if (ptr && argv[i]->kind == AIR_VAL_PTR && argv[i]->ptr.offset &&
+           !fold_scalar(c, argv[i]->ptr.offset, &const_offset)) {
+@@ -4012,7 +4094,8 @@ ptr_phi_is_unbound(const struct air_val *v)
+ static bool
+ ptr_phi_same_buffer(const struct air_ptr *a, const struct air_ptr *b)
+ {
+-   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image;
++   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image &&
++          a->index == b->index;
+ }
+ 
+ static nir_def *
