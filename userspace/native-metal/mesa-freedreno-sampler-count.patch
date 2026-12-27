@@ -1,0 +1,58 @@
+freedreno: tell the GPU how many samplers a shader names, not how many textures
+
+GL has a sampler per texture, so NSAMP was the number of textures. A Metal shader numbers them apart: RenderBox's
+filter_blur_fragment reads its one texture through its third constexpr sampler (coord::pixel, clamp to edge). NSAMP was
+then 1, the GPU read a sampler past the end as zeroes (normalized, repeat, nearest), and every tap of the blur landed
+near the middle of the texture: a flat square instead of a soft shadow under the shapes of an icon.
+
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -807,6 +807,9 @@
+    /* number of samplers/textures (which are currently 1:1): */
+    int num_samp;
+ 
++   /* one more than the highest sampler an instruction names: Metal numbers samplers apart from textures */
++   int num_sampler_states;
++
+    /* is there an implicit sampler to read framebuffer (FS only).. if
+     * so the sampler-idx is 'num_samp - 1' (ie. it is appended after
+     * the last "real" texture)
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3610,7 +3610,10 @@
+       if (sampler_idx >= 0) {
+          sampler = ir3_get_src(ctx, &tex->src[sampler_idx].src)[0];
+          sampler = ir3_COV(b, sampler, TYPE_U32, TYPE_U16);
++         ctx->so->num_sampler_states = 16;
+       } else {
++         ctx->so->num_sampler_states =
++            MAX2(ctx->so->num_sampler_states, (int)tex->sampler_index + 1);
+          sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+          info.samp_idx = tex->sampler_index;
+       }
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+@@ -394,7 +394,7 @@
+          COND(v->bindless_ubo, A6XX_SP_VS_CONFIG_BINDLESS_UBO) |
+          A6XX_SP_VS_CONFIG_NIBO(ir3_shader_nibo(v)) |
+          A6XX_SP_VS_CONFIG_NTEX(v->num_samp) |
+-         A6XX_SP_VS_CONFIG_NSAMP(v->num_samp);
++         A6XX_SP_VS_CONFIG_NSAMP(MAX2(v->num_samp, v->num_sampler_states));
+ }
+ 
+ template <chip CHIP>
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -89,7 +89,7 @@
+                      COND(v->bindless_ubo, A6XX_SP_CS_CONFIG_BINDLESS_UBO) |
+                      A6XX_SP_CS_CONFIG_NIBO(ir3_shader_nibo(v)) |
+                      A6XX_SP_CS_CONFIG_NTEX(v->num_samp) |
+-                     A6XX_SP_CS_CONFIG_NSAMP(v->num_samp)); /* SP_CS_CONFIG */
++                     A6XX_SP_CS_CONFIG_NSAMP(MAX2(v->num_samp, v->num_sampler_states))); /* SP_CS_CONFIG */
+ 
+    uint32_t local_invocation_id = v->cs.local_invocation_id;
+    uint32_t work_group_id = v->cs.work_group_id;
