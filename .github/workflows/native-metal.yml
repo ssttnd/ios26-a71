@@ -88,6 +88,7 @@ jobs:
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DEPTH_STENCIL_ONLY_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DONTCARE_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_DEPTH_STATE_PATCH']], check=True)
+              subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_SAMPLER_BICUBIC_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_TEXTURE_LAYOUT_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_BINDING_INDEX_PATCH']], check=True)
               subprocess.run(['git', '-C', generated, 'apply', os.environ['A71_PIPELINE_CACHE_PATCH']], check=True)
@@ -131,6 +132,7 @@ jobs:
           A71_DEPTH_STENCIL_ONLY_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-depth-stencil-only.patch
           A71_DONTCARE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-dontcare-clear.patch
           A71_DEPTH_STATE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-depth-state-without-attachment.patch
+          A71_SAMPLER_BICUBIC_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-sampler-bicubic.patch
           A71_TEXTURE_LAYOUT_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-texture-layout.patch
           A71_BINDING_INDEX_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-binding-index.patch
           A71_PIPELINE_CACHE_PATCH: ${{ github.workspace }}/userspace/native-metal/ios26-pipeline-cache.patch
