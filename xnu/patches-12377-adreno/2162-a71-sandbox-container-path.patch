@@ -1,0 +1,332 @@
+2162: sandbox container paths for app extensions (0240 was only in the iOS 16 kernel).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7589b50..3939340 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -415,6 +415,7 @@ static int execargs_alloc(struct image_params *imgp);
+ static int execargs_free(struct image_params *imgp);
+ static int exec_check_permissions(struct image_params *imgp);
+ static int exec_extract_strings(struct image_params *imgp);
++extern void sweet_sbcont_exec_env(proc_t p, const char *path, const char *env, const char *envend);    /* 2162 */
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+ static int exec_handle_sugid(struct image_params *imgp);
+ static int sugid_scripts = 0;
+@@ -2120,6 +2121,7 @@ grade:
+ 		sweet_exec_env_trace(leaf != NULL ? leaf + 1 : imgp->ip_startargv, proc_getpid(current_proc()),
+ 		    imgp->ip_endargv, imgp->ip_endenvv);
+ 		sweet_exec_delay(leaf != NULL ? leaf + 1 : imgp->ip_startargv);
++		sweet_sbcont_exec_env(p, imgp->ip_strings + strlen(EXECUTABLE_KEY), imgp->ip_endargv, imgp->ip_endenvv);
+ 	}
+ #endif
+ 
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 79dc5e7..1418ded 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -301,6 +301,11 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  */
+ static uint64_t sweet_sandbox_seen[4];
+ 
++void sweet_sbcont_exec_env(struct proc *p, const char *path, const char *env, const char *envend);     /* 2162 */
++static TUNABLE(int, sweet_sbcont_on, "sweetsbcont", 1);
++static bool sweet_sbcont_known(pid_t pid);
++static bool sweet_sbcont_required(struct proc *p);
++
+ #define SWEET_SBX_OP_EXT_ISSUE          5
+ #define SWEET_SBX_OP_EXT_CONSUME        6
+ #define SWEET_SBX_OP_CONTAINER_EXPECTED 0x43
+@@ -375,19 +380,267 @@ sweet_sandbox_extension_consume(user_addr_t arg)
+  * answer, only worked for iOS 16 because its caller reaches the call rarely.
+  */
+ static int
+-sweet_sandbox_container_expected(user_addr_t arg)
++sweet_sandbox_container_expected(struct proc *p, user_addr_t arg)
+ {
+ 	user_addr_t out[2];
+-	uint64_t zero = 0;
++	/* 2162: { belongs in a container, its path is known } */
++	const bool known = (sweet_sbcont_on & 2) != 0 && sweet_sbcont_known(proc_pid(p));
++	const bool yes = known || ((sweet_sbcont_on & 4) != 0 && sweet_sbcont_required(p));
++	const uint64_t answer[2] = { yes, known };
+ 	int error = copyin(arg, out, sizeof(out));
+ 	for (int i = 0; error == 0 && i < 2; i++) {
+ 		if (out[i] != 0) {
+-			error = copyout(&zero, out[i], sizeof(zero));
++			error = copyout(&answer[i], out[i], sizeof(answer[i]));
+ 		}
+ 	}
+ 	return error;
+ }
+ 
++/*
++ * 2162 (0240 of the iOS 16 kernel): op 4, sandbox_container_path_for_pid. PlugInKit's checkEnvironment asks it for the
++ * extension's own pid and raises an exception when it fails, so every extension that starts through PlugInKit died
++ * (speech voices, Spotlight indexers, Siri intents, the photo picker). launchd passes the container in the "Sandbox"
++ * spawn attributes (path at +0x50 on iOS 16; searched for elsewhere in the blob if it is not there) and as HOME.
++ * Remember it per pid at exec.
++ * iOS 26 has a second way: libSystem's _container_init asks op 0x43 whether the process belongs in a container and
++ * whether its path is known; if it is not, containermanagerd looks it up and stores it with op 0x42; then the process
++ * takes HOME and TMPDIR from op 4. The kernel answered "no container" to everyone and dropped what op 0x42 brought.
++ * sweetsbcont: 1 = the path (ops 4 and 0x42), 2 = op 0x43 says yes for a known path, 4 = and for extensions and
++ * processes with the container-required entitlement whose path is not known yet; 0 = off.
++ */
++#define SWEET_SBCONT_MAX        256
++#define SWEET_SBCONT_PATH       0x50
++static struct {
++	pid_t pid;
++	char  path[MAXPATHLEN];
++} sweet_sbcont[SWEET_SBCONT_MAX];
++static unsigned int sweet_sbcont_next;
++static LCK_GRP_DECLARE(sweet_sbcont_grp, "sweet_sbcont");
++static LCK_MTX_DECLARE(sweet_sbcont_mtx, &sweet_sbcont_grp);
++extern int proc_pidpathinfo_internal(proc_t p, uint64_t arg, char *buf, uint32_t buffersize, int32_t *retval);
++
++/* length of a container path at s (at most n bytes, NUL included), or 0 */
++static size_t
++sweet_sbcont_path_len(const char *s, size_t n)
++{
++	static const char *const roots[] = {
++		"/private/var/mobile/Containers/", "/var/mobile/Containers/",
++		"/private/var/containers/Data/", "/var/containers/Data/",
++	};
++	size_t len = strnlen(s, MIN(n, (size_t)MAXPATHLEN));
++	if (len == MIN(n, (size_t)MAXPATHLEN)) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		size_t r = strlen(roots[i]);
++		if (len > r && strncmp(s, roots[i], r) == 0) {
++			return len;
++		}
++	}
++	return 0;
++}
++
++/* len 0 forgets the pid */
++static void
++sweet_sbcont_store(pid_t pid, const char *path, size_t len)
++{
++	unsigned int i;
++	lck_mtx_lock(&sweet_sbcont_mtx);
++	for (i = 0; i < SWEET_SBCONT_MAX && sweet_sbcont[i].pid != pid; i++) {
++	}
++	if (i == SWEET_SBCONT_MAX && len != 0) {
++		for (i = 0; i < SWEET_SBCONT_MAX && sweet_sbcont[i].pid != 0; i++) {
++		}
++		if (i == SWEET_SBCONT_MAX) {
++			i = sweet_sbcont_next++ % SWEET_SBCONT_MAX;     /* full: the oldest goes */
++		}
++	}
++	if (i < SWEET_SBCONT_MAX) {
++		sweet_sbcont[i].pid = len != 0 ? pid : 0;
++		memcpy(sweet_sbcont[i].path, path, len);
++		sweet_sbcont[i].path[len] = '\0';
++	}
++	lck_mtx_unlock(&sweet_sbcont_mtx);
++}
++
++/* kern_exec.c, arguments and environment are read: a new image in this pid starts with what its HOME says */
++void
++sweet_sbcont_exec_env(struct proc *p, const char *path, const char *env, const char *envend)
++{
++	if (!sweet_sbcont_on || path == NULL || env == NULL) {
++		return;
++	}
++	pid_t pid = proc_pid(p);
++	sweet_sbcont_store(pid, "", 0);
++	if (strncmp(path, "/System/", 8) != 0 && strncmp(path, "/Applications/", 14) != 0 &&
++	    strncmp(path, "/private/var/containers/", 24) != 0 && strncmp(path, "/var/containers/", 16) != 0) {
++		return;
++	}
++	for (const char *s = env; s < envend;) {
++		size_t n = strnlen(s, (size_t)(envend - s));
++		if (n > 5 && strncmp(s, "HOME=", 5) == 0) {
++			size_t len = sweet_sbcont_path_len(s + 5, (size_t)(envend - s) - 5);
++			if (len != 0) {
++				sweet_sbcont_store(pid, s + 5, len);
++			}
++			return;
++		}
++		s += n + 1;
++	}
++}
++
++/* exec hook: only records the container of the spawn attributes, never fails the exec or asks for a transition */
++static int
++sweet_sandbox_check_execve(kauth_cred_t old __unused, struct vnode *vp, off_t offset __unused,
++    struct vnode *scriptvp __unused, struct label *vnodelabel __unused, struct label *scriptvnodelabel __unused,
++    struct label *execlabel __unused, struct proc *p, void *macpolicyattr, size_t macpolicyattrlen)
++{
++	const char *blob = macpolicyattr;
++	if (!sweet_sbcont_on || blob == NULL) {
++		return 0;
++	}
++	/* what launchd passes for an extension: the strings of the first eight blobs */
++	static int dumped;
++	char leaf[64] = "";
++	const char *base = vp != NULL ? vnode_getname(vp) : NULL;
++	if (base != NULL) {
++		strlcpy(leaf, base, sizeof(leaf));
++		vnode_putname(base);
++	}
++	if (dumped < 8 && (strnstr(leaf, "Widget", sizeof(leaf)) != NULL || strnstr(leaf, "Extension", sizeof(leaf)) != NULL ||
++	    strnstr(leaf, "Poster", sizeof(leaf)) != NULL || strnstr(leaf, "AUSP", sizeof(leaf)) != NULL)) {
++		dumped++;
++		printf("SWEET Sandbox: %s[%d] spawn attributes, 0x%zx bytes\n", leaf, proc_pid(p), macpolicyattrlen);
++		for (size_t i = 0; i < macpolicyattrlen;) {
++			size_t n = 0;
++			while (i + n < macpolicyattrlen && blob[i + n] >= 0x20 && blob[i + n] < 0x7f) {
++				n++;
++			}
++			if (n >= 6) {
++				printf("SWEET Sandbox:   +0x%zx '%.*s'\n", i, (int)MIN(n, (size_t)160), blob + i);
++			}
++			i += n + 1;
++		}
++	}
++	size_t at = SWEET_SBCONT_PATH, len = 0;
++	if (macpolicyattrlen > at) {
++		len = sweet_sbcont_path_len(blob + at, macpolicyattrlen - at);
++	}
++	for (size_t i = 0; len == 0 && i < macpolicyattrlen; i++) {
++		if (blob[i] == '/' && (i == 0 || blob[i - 1] == '\0')) {
++			at = i;
++			len = sweet_sbcont_path_len(blob + at, macpolicyattrlen - at);
++		}
++	}
++	if (len != 0) {
++		static int logged;
++		sweet_sbcont_store(proc_pid(p), blob + at, len);
++		if (logged < 4) {
++			logged++;
++			printf("SWEET Sandbox: pid %d container in the spawn attributes at +0x%zx of 0x%zx\n",
++			    proc_pid(p), at, macpolicyattrlen);
++		}
++	}
++	return 0;
++}
++
++/* op 4: { pid (0 = self), 0, buffer, its size, 0 } */
++static int
++sweet_sandbox_container_path(struct proc *p, user_addr_t arg)
++{
++	uint64_t a[5];
++	int error = copyin(arg, a, sizeof(a));
++	if (error != 0) {
++		return error;
++	}
++	pid_t pid = a[0] != 0 ? (pid_t)a[0] : proc_pid(p);
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (path == NULL) {
++		return ENOMEM;
++	}
++	size_t len = 0;
++	lck_mtx_lock(&sweet_sbcont_mtx);
++	for (unsigned int i = 0; i < SWEET_SBCONT_MAX; i++) {
++		if (sweet_sbcont[i].pid == pid) {
++			len = strlcpy(path, sweet_sbcont[i].path, MAXPATHLEN);
++			break;
++		}
++	}
++	lck_mtx_unlock(&sweet_sbcont_mtx);
++	if (len == 0) {
++		error = ENOENT;                 /* not in a container */
++	} else if (len + 1 > a[3]) {
++		error = ERANGE;
++	} else {
++		error = copyout(path, (user_addr_t)a[2], len + 1);
++	}
++	kfree_data(path, MAXPATHLEN);
++	static int logged;
++	if (pid == proc_pid(p) && logged < 40) {
++		logged++;
++		char name[32];
++		proc_name(pid, name, sizeof(name));
++		printf("SWEET Sandbox: %s[%d] asks for its container -> %d\n", name, pid, error);
++	}
++	return error;
++}
++
++/* op 0x42: { pid, pidversion, path }; containermanagerd gives a process its container */
++static int
++sweet_sandbox_set_container_path(user_addr_t arg)
++{
++	uint64_t a[3];
++	int error = copyin(arg, a, sizeof(a));
++	if (error != 0 || a[2] == 0) {
++		return error;
++	}
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (path == NULL) {
++		return ENOMEM;
++	}
++	size_t done = 0;
++	error = copyinstr((user_addr_t)a[2], path, MAXPATHLEN, &done);
++	if (error == 0 && done > 1) {
++		sweet_sbcont_store((pid_t)a[0], path, done - 1);
++	}
++	static int logged;
++	if (logged < 24) {
++		logged++;
++		printf("SWEET Sandbox: container set for pid %d -> %d\n", (pid_t)a[0], error);
++	}
++	kfree_data(path, MAXPATHLEN);
++	return error;
++}
++
++static bool
++sweet_sbcont_known(pid_t pid)
++{
++	bool known = false;
++	lck_mtx_lock(&sweet_sbcont_mtx);
++	for (unsigned int i = 0; i < SWEET_SBCONT_MAX && !known; i++) {
++		known = sweet_sbcont[i].pid == pid;
++	}
++	lck_mtx_unlock(&sweet_sbcont_mtx);
++	return known;
++}
++
++/* does the current process belong in a container although nobody has named it yet? */
++static bool
++sweet_sbcont_required(struct proc *p)
++{
++	if (IOTaskHasEntitlementAsBooleanOrObject(current_task(), "com.apple.private.security.container-required")) {
++		return true;
++	}
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	int32_t unused = 0;
++	bool yes = path != NULL && proc_pidpathinfo_internal(p, 0, path, MAXPATHLEN, &unused) == 0 &&
++	    strnstr(path, "/PlugIns/", MAXPATHLEN) != NULL && strnstr(path, ".appex/", MAXPATHLEN) != NULL;
++	if (path != NULL) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	return yes;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -403,9 +656,11 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	case SWEET_SBX_OP_EXT_CONSUME:
+ 		return sweet_sandbox_extension_consume(arg);
+ 	case SWEET_SBX_OP_CONTAINER_EXPECTED:
+-		return sweet_sandbox_container_expected(arg);
+-	case 4:         /* container path (audit token / pid): "not in a container" */
+-		return ENOENT;
++		return sweet_sandbox_container_expected(p, arg);
++	case 0x42:      /* containermanagerd stores a container path */
++		return sweet_sbcont_on ? sweet_sandbox_set_container_path(arg) : 0;
++	case 4:         /* container path (pid) */
++		return sweet_sandbox_container_path(p, arg);
+ 	default:
+ 		return 0;
+ 	}
+@@ -633,6 +888,7 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ static const struct mac_policy_ops sweet_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = sweet_sandbox_syscall,
+ 	.mpo_priv_grant = sweet_sandbox_priv_grant,
++	.mpo_cred_check_label_update_execve = sweet_sandbox_check_execve,      /* 2162 */
+ };
+ 
+ static struct mac_policy_conf sweet_sandbox_mac_conf = {
