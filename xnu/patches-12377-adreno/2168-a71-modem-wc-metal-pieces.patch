@@ -1,0 +1,142 @@
+2168: the modem image goes through a write-combining window; Metal addresses in 48 pieces of 32 MiB.
+
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index dc649e5..05f20ad 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -170,6 +170,47 @@ sweet_pmem_probe_read(uint64_t pa)
+ 	return v;
+ }
+ 
++/*
++ * 2168: the modem's memory (A71: 0x8d000000 + 0x8c00000) is DRAM that is not ours, so its image, 61 MB of segments and
++ * the zeros up to 140 MB, went word by word through a device mapping; wland was in that step for most of the first
++ * minute of a boot. As Linux does (ioremap_wc in q6v5): a write-combining window, for writes only, and gone before the
++ * call returns, since nothing may read there speculatively once the modem owns the memory.
++ */
++#define PMEM_WC_START   0x8d000000ULL
++#define PMEM_WC_END     0x95c00000ULL
++
++static int
++pm_write_combined(struct uio *uio)
++{
++	const uint64_t pa = (uint64_t)uio_offset(uio), win = pa & ~(PMEM_WIN - 1);
++	const uint64_t n = MIN((uint64_t)uio_resid(uio), PMEM_WIN - (pa - win));
++	/* a device mapping of the same memory would be a second memory type for it */
++	for (unsigned i = 0; i < PMEM_MAPS; i++) {
++		if (pm_map[i].va && pm_map[i].win == win) {
++			ml_io_unmap(pm_map[i].va, PMEM_WIN);
++			pm_map[i].va = 0;
++		}
++	}
++	const vm_offset_t va = ml_io_map_unmappable((vm_offset_t)win, PMEM_WIN, VM_WIMG_WCOMB);
++	if (!va) {
++		return ENOMEM;
++	}
++	int err = 0;
++	for (uint64_t done = 0; !err && done < n;) {
++		/* through the bounce page: a fault on the user's side stays away from the window, and only words are written */
++		const unsigned part = (unsigned)MIN(n - done, (uint64_t)sizeof(pm_bounce));
++		err = uiomove((caddr_t)pm_bounce, (int)part, uio);
++		volatile uint32_t *to = (volatile uint32_t *)(va + (vm_offset_t)(pa - win + done));
++		for (unsigned i = 0; !err && i < part / 4; i++) {
++			to[i] = pm_bounce[i];
++		}
++		done += part;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	ml_io_unmap(va, PMEM_WIN);
++	return err;
++}
++
+ static int
+ pm_rw(struct uio *uio, bool write)
+ {
+@@ -208,6 +249,10 @@ pm_rw(struct uio *uio, bool write)
+ 				voted_at = now;
+ 			}
+ 		}
++		if (write && pa >= PMEM_WC_START && pa < PMEM_WC_END && uio_resid(uio) >= PAGE_SIZE && !(uio_resid(uio) & 3)) {
++			err = pm_write_combined(uio);
++			continue;
++		}
+ 		const bool trace = pm_traced < 48;
+ 		if (trace) {
+ 			pm_traced++;
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 3ce2dd8..8f90efa 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -45,10 +45,10 @@ struct Backend {
+  bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
+  bool wptr_kick=false;   // sweetwptrkick=1 (2002): rewrite CP_RB_WPTR every 20 ms while a fence is slow
+  /* Slot 0 is backboardd's original window. The other clients' addresses come in
+-  * 128 MiB pieces of the same arena; a client's slot is its first piece, which
++  * 32 MiB pieces of the same arena; a client's slot is its first piece, which
+   * also gives it its own queue range, so one client's IOVAs can never collide with another's. */
+- bool slot_open[13]={};
+- unsigned extra_slots=12;
++ bool slot_open[49]={};
++ unsigned extra_slots=48;
+ } backend;
+ /* 0x70000000.. holds the kernel's CP firmware/ring/fence (A618_CP_IOVA): the
+  * 0129 windows overlapped it and every extra BoMap was refused as Busy.
+@@ -58,8 +58,11 @@ struct Backend {
+  * 2161: they are 0x10000000..0x70000000, twelve pieces of 128 MiB. A client gets two neighbours (256 MiB) while
+  * more than four pieces are free, or one. There were three windows, so Metal was for a short list of processes, and an app
+  * that insists on a device (Vision Pro's RealityKit) died without one. */
+-enum : uint64_t {ExtraWindowStart=0x10000000,ExtraPieceBytes=0x8000000};
+-enum : unsigned {ExtraPieces=12};
++/* 2168: 48 pieces of 32 MiB. Twelve owners were not enough: apps in the background and the location prompt keep theirs,
++ * and the wallpaper gallery starts ten poster extensions at once; each was refused and crashed. An app gets 256 MiB while
++ * more than half is free, then 128; an extension or a service 128, then 64; when little is left, what there is, from 32. */
++enum : uint64_t {ExtraWindowStart=0x10000000,ExtraPieceBytes=0x2000000};
++enum : unsigned {ExtraPieces=48};
+ /* 2138: names added by the boot-arg sweetmtlextra=NAME[,NAME...] (p_comm-style short names). */
+ static char extra_names_arg[160];
+ /* Processes that receive a Metal device besides backboardd. AegirPoster (the
+@@ -95,6 +98,30 @@ static bool bundled_client(const char *name)
+  IODelete(path,char,PathBytes);
+  return bundled;
+ }
++/* 2168: the main program of an app, as opposed to its extensions, XPC services and daemons. */
++static bool app_client(void)
++{
++ enum : unsigned {PathBytes=1024};
++ char *path=IONew(char,PathBytes);
++ if(!path)return false;
++ int32_t unused=0;
++ path[0]=0;
++ const bool known=!proc_pidpathinfo_internal(current_proc(),0,path,PathBytes,&unused);
++ path[PathBytes-1]=0;
++ const bool app=known && strnstr(path,".app/",PathBytes) && !strnstr(path,".appex/",PathBytes) && !strnstr(path,".xpc/",PathBytes);
++ IODelete(path,char,PathBytes);
++ return app;
++}
++/* 2168: the first run of `pieces` free neighbours, on a multiple of its size; 0 = none. */
++static unsigned find_pieces(unsigned pieces)
++{
++ for(unsigned at=1;at+pieces-1<=backend.extra_slots;at+=pieces) {
++  unsigned n=0;
++  while(n<pieces && !backend.slot_open[at+n])++n;
++  if(n==pieces)return at;
++ }
++ return 0;
++}
+ /* 2138: log a process that asks for a Metal device and is not on the list (twice per name, 24 names). */
+ static void log_refused_client(const char *name)
+ {
+@@ -373,10 +400,9 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+  } else {
+   unsigned free_pieces=0;
+   for(unsigned i=1;i<=backend.extra_slots;++i)free_pieces+=!backend.slot_open[i];
+-  if(free_pieces>4)
+-   for(unsigned i=1;i<backend.extra_slots && !slot;i+=2)if(!backend.slot_open[i] && !backend.slot_open[i+1]) {slot=i;pieces=2;}
+-  if(!slot)for(slot=1;slot<=backend.extra_slots && backend.slot_open[slot];++slot) {}
+-  if(slot>backend.extra_slots || !healthy()) {
++  pieces=app_client()?(free_pieces>24?8:4):(free_pieces>16?4:2);
++  while(!(slot=find_pieces(pieces)) && pieces>1)pieces/=2;
++  if(!slot || !healthy()) {
+    IOLog("SWEET RENDER: %s refused: no free extra Metal slot\n",name);
+    IOLockUnlock(backend.lock);return kIOReturnBusy;
+   }
