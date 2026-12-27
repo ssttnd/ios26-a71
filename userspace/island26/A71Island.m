@@ -498,6 +498,150 @@ static void IRestartStalePosterBoard(void) {
     free(list);
 }
 
+// ---- Cellular state in the status bar ----
+// CommCenter has no Apple baseband here, so SpringBoard's telephony status stays empty. wland talks to the Qualcomm
+// modem (QMI) and writes "sim=0 reg=1 bars=3 rat=8 op=Name" to /var/local/cell.bars, then posts org.a71.cell. The same
+// data goes into the telephony status domain that every status bar reads: real values only, no card = no card.
+// The data network type stays empty: there is no mobile data connection.
+#define ICELL_FILE "/var/local/cell.bars"
+static NSHashTable *ICellPublishers;      // weak, main thread or under @synchronized
+static Class ICellPubClass;
+
+static BOOL ICellRead(int *sim, int *reg, int *bars, char op[64]) {
+    char line[160] = "";
+    FILE *f = fopen(ICELL_FILE, "r");
+    if (!f) return NO;
+    BOOL ok = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    int rat = 0;
+    op[0] = 0;
+    if (!ok || sscanf(line, "sim=%d reg=%d bars=%d rat=%d", sim, reg, bars, &rat) != 4) return NO;
+    char *o = strstr(line, " op=");
+    if (o) {
+        snprintf(op, 64, "%s", o + 4);
+        op[strcspn(op, "\r\n")] = 0;
+    }
+    return YES;
+}
+
+static void ICellSet(id o, NSString *key, id value) {
+    @try { [o setValue:value forKey:key]; } @catch (NSException *e) { ILOG("cell: %@: %@", key, e.reason); }
+}
+
+// data: STMutableTelephonyStatusDomainData. Service states: 0 no service, 1 searching, 2 service, 3 emergency only.
+static void ICellApply(id data) {
+    int sim, reg, bars;
+    char op[64];
+    if (![data respondsToSelector:NSSelectorFromString(@"setSIMOneInfo:")] || !ICellRead(&sim, &reg, &bars, op)) return;
+    id info = [[data valueForKey:@"SIMOneInfo"] mutableCopy] ?: [NSClassFromString(@"STMutableTelephonyStatusDomainSIMInfo") new];
+    if (!info) return;
+    BOOL card = sim == 1;
+    int state = !card ? 0 : reg == 1 ? 2 : reg == 2 ? 1 : 0;
+    NSString *name = !card ? @"No SIM" : state == 2 ? (op[0] ? [NSString stringWithUTF8String:op] : nil)
+                           : state == 1 ? @"Searching…" : @"No Service";
+    ICellSet(info, @"SIMPresent", @(card));
+    ICellSet(info, @"maxSignalStrengthBars", @4);
+    ICellSet(info, @"signalStrengthBars", @(state == 2 ? MAX(0, MIN(4, bars)) : 0));
+    ICellSet(info, @"serviceState", @(state));
+    ICellSet(info, @"cellularServiceState", @(state));
+    ICellSet(info, @"serviceDescription", name);
+    ICellSet(data, @"SIMOneInfo", info);
+    ICellSet(data, @"cellularRadioCapabilityEnabled", @YES);
+}
+
+static void ICellRemember(id publisher) {
+    BOOL fresh = NO;
+    @synchronized (ICellPublishers) {
+        if (![ICellPublishers containsObject:publisher]) {
+            [ICellPublishers addObject:publisher];
+            fresh = YES;
+        }
+    }
+    if (fresh) ILOG("cell: publisher %p", publisher);
+}
+
+static void ICellPush(const char *why) {
+    NSArray *all;
+    @synchronized (ICellPublishers) { all = ICellPublishers.allObjects; }
+    if (!all.count) {                      // nobody publishes telephony: do it ourselves
+        static id own;
+        if (!own) own = [ICellPubClass new];
+        if (own) all = @[ own ];
+    }
+    for (id p in all)
+        ((void (*)(id, SEL, id))objc_msgSend)(p, NSSelectorFromString(@"updateDataWithBlock:"), ^(id d, void *ctx) {});
+    int sim = -1, reg = -1, bars = -1;
+    char op[64];
+    BOOL ok = ICellRead(&sim, &reg, &bars, op);
+    ILOG("cell: %s, %lu publisher(s), file %d: sim %d reg %d bars %d", why, (unsigned long)all.count, ok, sim, reg, bars);
+}
+
+// The setters live in STStatusDomainPublisher, the parent of every domain's publisher: override them in the telephony
+// subclass only.
+static BOOL ICellOverride(NSString *name, id (^make)(IMP old, SEL sel)) {
+    SEL sel = NSSelectorFromString(name);
+    Method m = class_getInstanceMethod(ICellPubClass, sel);
+    if (!m) {
+        ILOG("cell: no %@", name);
+        return NO;
+    }
+    IMP old = method_getImplementation(m);
+    IMP mine = imp_implementationWithBlock(make(old, sel));
+    if (!class_addMethod(ICellPubClass, sel, mine, method_getTypeEncoding(m)))
+        method_setImplementation(m, mine);
+    return YES;
+}
+
+static void ICellNote(CFNotificationCenterRef c, void *o, CFNotificationName n, const void *obj, CFDictionaryRef i) {
+    ICellPush("modem");
+}
+
+static void ICellInstall(void) {
+    ICellPubClass = NSClassFromString(@"STTelephonyStatusDomainPublisher");
+    if (!ICellPubClass) {
+        ILOG("cell: no telephony publisher class");
+        return;
+    }
+    ICellPublishers = [NSHashTable weakObjectsHashTable];
+    for (NSString *name in @[ @"setData:withContext:completion:", @"setVolatileData:withContext:completion:" ])
+        ICellOverride(name, ^id(IMP old, SEL sel) {
+            return ^(id self, id data, id context, id completion) {
+                ICellRemember(self);
+                id mine = [data mutableCopy];
+                if (mine) ICellApply(mine);
+                ((void (*)(id, SEL, id, id, id))old)(self, sel, mine ?: data, context, completion);
+            };
+        });
+    for (NSString *name in @[ @"updateDataWithBlock:completion:", @"updateVolatileDataWithBlock:completion:" ])
+        ICellOverride(name, ^id(IMP old, SEL sel) {
+            return ^(id self, void (^block)(id, void *), id completion) {
+                ICellRemember(self);
+                void (^both)(id, void *) = ^(id data, void *context) {
+                    if (block) block(data, context);
+                    ICellApply(data);
+                };
+                ((void (*)(id, SEL, id, id))old)(self, sel, both, completion);
+            };
+        });
+    for (NSString *name in @[ @"updateDataWithBlock:", @"updateVolatileDataWithBlock:" ])
+        ICellOverride(name, ^id(IMP old, SEL sel) {
+            return ^(id self, void (^block)(id, void *)) {
+                ICellRemember(self);
+                void (^both)(id, void *) = ^(id data, void *context) {
+                    if (block) block(data, context);
+                    ICellApply(data);
+                };
+                ((void (*)(id, SEL, id))old)(self, sel, both);
+            };
+        });
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), &ICellPublishers, ICellNote,
+                                    CFSTR("org.a71.cell"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil
+                                                       queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ICellPush("start"); });
+    }];
+}
+
 __attribute__((constructor)) static void IInit(void) {
     @autoreleasepool {
         ILog = os_log_create("org.a71.island", "tweak");
@@ -529,6 +673,7 @@ __attribute__((constructor)) static void IInit(void) {
         @try {
             IInstall();
             ISmoothInstall();
+            if (!p[@"CellState"] || [p[@"CellState"] boolValue]) ICellInstall();
         } @catch (NSException *e) {
             ILOG("install: %@", e);
         }
