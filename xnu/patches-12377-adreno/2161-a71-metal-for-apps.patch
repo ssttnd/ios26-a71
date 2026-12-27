@@ -1,0 +1,187 @@
+2161: every app can have a Metal device: twelve windows of GPU addresses.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 60ff11d..3ce2dd8 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -44,19 +44,22 @@ struct Backend {
+  bool present_swap_fence=false;   // sweetpresentfence=1: wait for the SwapEnd-time fence
+  bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
+  bool wptr_kick=false;   // sweetwptrkick=1 (2002): rewrite CP_RB_WPTR every 20 ms while a fence is slow
+- /* Slot 0 is backboardd's original window. Extra slots are separate 256 MiB
+-  * windows of the same 2 GiB arena above it, each with its own queue range,
+-  * so one client's IOVAs can never collide with another's. */
+- bool slot_open[7]={false,false,false,false,false,false,false};
+- unsigned extra_slots=3;
+- uint64_t window_bytes=0x10000000;   // 2138: sweetm2window=128 halves it (6 slots in the same 768 MiB)
++ /* Slot 0 is backboardd's original window. The other clients' addresses come in
++  * 128 MiB pieces of the same arena; a client's slot is its first piece, which
++  * also gives it its own queue range, so one client's IOVAs can never collide with another's. */
++ bool slot_open[13]={};
++ unsigned extra_slots=12;
+ } backend;
+ /* 0x70000000.. holds the kernel's CP firmware/ring/fence (A618_CP_IOVA): the
+  * 0129 windows overlapped it and every extra BoMap was refused as Busy.
+  * 2156: backboardd has 0x80000000..0xf0000000. With 768 MiB it ran out of addresses in the App Library and every
+- * further glass texture was refused. The extra windows moved below the CP range, 0x40000000..0x70000000: 3 x 256 MiB
+- * or (2138) 6 x 128 MiB. 0xf0000000.. is the framebuffer's present-copy range (0246). */
+-enum : uint64_t {ExtraWindowStart=0x40000000,ExtraArenaBytes=0x30000000};
++ * further glass texture was refused. The extra windows moved below the CP range. 0xf0000000.. is the framebuffer's
++ * present-copy range (0246).
++ * 2161: they are 0x10000000..0x70000000, twelve pieces of 128 MiB. A client gets two neighbours (256 MiB) while
++ * more than four pieces are free, or one. There were three windows, so Metal was for a short list of processes, and an app
++ * that insists on a device (Vision Pro's RealityKit) died without one. */
++enum : uint64_t {ExtraWindowStart=0x10000000,ExtraPieceBytes=0x8000000};
++enum : unsigned {ExtraPieces=12};
+ /* 2138: names added by the boot-arg sweetmtlextra=NAME[,NAME...] (p_comm-style short names). */
+ static char extra_names_arg[160];
+ /* Processes that receive a Metal device besides backboardd. AegirPoster (the
+@@ -73,6 +76,25 @@ bool extra_client(const char *name)
+  }
+  return false;
+ }
++extern "C" int proc_pidpathinfo_internal(proc_t p,uint64_t arg,char *buf,uint32_t buffersize,int32_t *retval);
++/* 2161: sweetmtlall=1 (default): apps, their extensions and XPC services, SpringBoard excepted; 0: only the list above; 2: every process. */
++static int metal_for_all=1;
++static bool bundled_client(const char *name)
++{
++ if(metal_for_all<=0)return false;
++ if(metal_for_all>=2)return true;
++ if(!strcmp(name,"SpringBoard"))return false;
++ enum : unsigned {PathBytes=1024};
++ char *path=IONew(char,PathBytes);
++ if(!path)return false;
++ int32_t unused=0;
++ path[0]=0;
++ const bool known=!proc_pidpathinfo_internal(current_proc(),0,path,PathBytes,&unused);
++ path[PathBytes-1]=0;
++ const bool bundled=known && (strnstr(path,".app/",PathBytes) || strnstr(path,".appex/",PathBytes) || strnstr(path,".xpc/",PathBytes));
++ IODelete(path,char,PathBytes);
++ return bundled;
++}
+ /* 2138: log a process that asks for a Metal device and is not on the list (twice per name, 24 names). */
+ static void log_refused_client(const char *name)
+ {
+@@ -278,11 +300,11 @@ class AGXDeviceUserClient : public IOUserClient {
+  NativeAdrenoUserClient *core_=nullptr;
+  task_t task_=TASK_NULL;
+  bool mounted_=false,closed_=false;
+- unsigned slot_=0;
++ unsigned slot_=0,pieces_=1;
+  NativeAdrenoAbiDeviceInfo info_{};   // this client's window; outlives core_
+  unsigned trace_calls_=0,trace_errors_=0;
+ public:
+- bool mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot);
++ bool mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot,unsigned pieces);
+  IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
+      IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;
+  IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+@@ -304,13 +326,13 @@ public:
+      IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(AGXAccelerator,IOAcceleratorES)
+-bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot)
++bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot,unsigned pieces)
+ {
+  if(!IOUserClient::initWithTask(task,securityID,type,properties))return false;
+- task_=task;slot_=slot;info_=backend.info;
++ task_=task;slot_=slot;pieces_=pieces;info_=backend.info;
+  if(slot) {
+-  info_.va_start=ExtraWindowStart+(uint64_t)(slot-1)*backend.window_bytes;
+-  info_.va_size=backend.window_bytes;
++  info_.va_start=ExtraWindowStart+(uint64_t)(slot-1)*ExtraPieceBytes;
++  info_.va_size=pieces*ExtraPieceBytes;
+   if(info_.va_start<backend.info.va_start+backend.info.va_size &&
+      backend.info.va_start<info_.va_start+info_.va_size)return false;
+  }
+@@ -338,33 +360,38 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+  if(type!=0x4147 || task!=current_task())return kIOReturnUnsupported;
+  char name[32]={};proc_selfname(name,sizeof name);
+  const bool compositor=!strcmp(name,"backboardd");
+- if(!compositor && !(backend.extra_slots && extra_client(name))) {
++ if(!compositor && !(backend.extra_slots && (extra_client(name) || bundled_client(name)))) {
+   log_refused_client(name);
+   return kIOReturnNotPrivileged;
+  }
+  IOLockLock(backend.lock);
+  static unsigned open_traces=0;
+- if(open_traces<16) {++open_traces;IOLog("SWEET RENDER: %s open type=%#x\n",name,type); }
+- unsigned slot=0;
++ if(open_traces<200) {++open_traces;IOLog("SWEET RENDER: %s open type=%#x\n",name,type); }
++ unsigned slot=0,pieces=1;
+  if(compositor) {
+   if(backend.opened || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnBusy;}
+  } else {
+-  for(slot=1;slot<=backend.extra_slots && backend.slot_open[slot];++slot) {}
++  unsigned free_pieces=0;
++  for(unsigned i=1;i<=backend.extra_slots;++i)free_pieces+=!backend.slot_open[i];
++  if(free_pieces>4)
++   for(unsigned i=1;i<backend.extra_slots && !slot;i+=2)if(!backend.slot_open[i] && !backend.slot_open[i+1]) {slot=i;pieces=2;}
++  if(!slot)for(slot=1;slot<=backend.extra_slots && backend.slot_open[slot];++slot) {}
+   if(slot>backend.extra_slots || !healthy()) {
+    IOLog("SWEET RENDER: %s refused: no free extra Metal slot\n",name);
+    IOLockUnlock(backend.lock);return kIOReturnBusy;
+   }
+  }
+  auto client=new AGXDeviceUserClient;
+- if(!client || !client->mount(task,securityID,type,properties,slot) || !client->attach(this) || !client->start(this)) {
++ if(!client || !client->mount(task,securityID,type,properties,slot,pieces) || !client->attach(this) || !client->start(this)) {
+   if(client)client->release();
+   IOLockUnlock(backend.lock);return kIOReturnNoResources;
+  }
+  if(compositor)backend.opened=true;
+- backend.slot_open[slot]=true;*handler=client;
++ for(unsigned i=0;i<pieces;++i)backend.slot_open[slot+i]=true;
++ *handler=client;
+  IOLog("SWEET RENDER: %s client connected ABI=%u slot=%u window=%#llx+%#llx\n",name,NativeAdrenoAbiVersion,
+-   slot,slot?ExtraWindowStart+(uint64_t)(slot-1)*backend.window_bytes:backend.info.va_start,
+-   slot?backend.window_bytes:backend.info.va_size);
++   slot,slot?ExtraWindowStart+(uint64_t)(slot-1)*ExtraPieceBytes:backend.info.va_start,
++   slot?pieces*(uint64_t)ExtraPieceBytes:backend.info.va_size);
+  IOLockUnlock(backend.lock);return kIOReturnSuccess;
+ }
+ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory)
+@@ -649,7 +676,7 @@ IOReturn AGXDeviceUserClient::clientClose()
+   // Keep uncertain GPU resources and their bookkeeping alive for this boot.
+   retain();
+  } else {
+-  mounted_=false;backend.slot_open[slot_]=false;
++  mounted_=false;for(unsigned i=0;i<pieces_;++i)backend.slot_open[slot_+i]=false;
+   if(!slot_)backend.opened=false;
+   if(slot_)IOLog("SWEET RENDER: extra Metal slot %u closed\n",slot_);
+  }
+@@ -739,14 +766,13 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+  } else IOLog("SWEET GLES: native A618 transport published; Metal discovery disabled for GLES boot\n");
+  provider->setProperty("model","Adreno 618");
+  provider->setProperty("NativeAdrenoABI",NativeAdrenoAbiVersion,32);
+- int window_mib=256;PE_parse_boot_argn("sweetm2window",&window_mib,sizeof(window_mib));
+- backend.window_bytes=window_mib==128?0x8000000ull:0x10000000ull;
+- const unsigned max_extra=(unsigned)(ExtraArenaBytes/backend.window_bytes);   // 3 or 6
++ const unsigned max_extra=ExtraPieces;
++ PE_parse_boot_argn("sweetmtlall",&metal_for_all,sizeof(metal_for_all));
+  int extra=(int)max_extra;PE_parse_boot_argn("sweetm2extra",&extra,sizeof(extra));
+  backend.extra_slots=extra<0?0u:((unsigned)extra>max_extra?max_extra:(unsigned)extra);
+  if(!PE_parse_boot_arg_str("sweetmtlextra",extra_names_arg,sizeof extra_names_arg))extra_names_arg[0]=0;
+- IOLog("SWEET RENDER: extra Metal windows %llu MiB, slots %u, added clients '%s'\n",
+-   backend.window_bytes>>20,backend.extra_slots,extra_names_arg);
++ IOLog("SWEET RENDER: extra Metal windows %u x %llu MiB, for %s, added clients '%s'\n",
++   backend.extra_slots,ExtraPieceBytes>>20,metal_for_all>=2?"every process":metal_for_all==1?"apps":"the list",extra_names_arg);
+  int import_sync=0;PE_parse_boot_argn("sweetimportsync",&import_sync,sizeof(import_sync));
+  native_adreno_import_sync=import_sync!=0;
+  uint32_t below_kib=2048;PE_parse_boot_argn("sweetimportmin",&below_kib,sizeof(below_kib));
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index ea753ea..af994d6 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -14,8 +14,9 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *
+     const NativeAdrenoRingClock *,int (*)(void *),int (*)(void *,uint32_t,uint32_t *),const NativeAdrenoAbiDeviceInfo *);
+ 
+ namespace {
+-constexpr unsigned PollBudget=100000, TableBytes=0x604000;   /* 2156: 1536 leaf tables + 3 + 1 */
+-constexpr uint64_t ArenaStart=0x40000000, ArenaBytes=0xc0000000;
++constexpr unsigned PollBudget=100000, TableBytes=0x785000;   /* 2161: 1920 leaf tables + 4 + 1 */
++/* 2161: from 0x10000000, it was 0x40000000. Below it stays unmapped: the GPU keeps its GMEM at 0x100000. */
++constexpr uint64_t ArenaStart=0x10000000, ArenaBytes=0xf0000000;
+ struct BootVm {
+  NativeAdrenoMemory tables,firmware,ring,fence;
+  NativeAdrenoVm vm;
