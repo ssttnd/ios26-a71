@@ -237,3 +237,7 @@ Confirm `SWEET FB: swap` shows a 1080×2340 source and destination before assess
   the icons anew with extra env lines and puts the active icon cache back; `build/isd2png.py` turns an icon cache into a
   picture; `build/isl-install.sh RUN` installs A71Island. Never reset the active icon cache.
 - Keep the screen off when it is not needed: with it on, a PC port does not cover what the phone draws.
+- wland's log is not in the USB log. From TWRP: `python -X utf8 tools/a71-hfs-get.py ADB /private/var/local/wland.log OUT`
+  (last boot's is `.prev`). It holds the network name: keep it out of git.
+- A wland installed by payload is only used from the second boot: the first one starts the old file before the payload.
+- `SWEET_DRAW_DUMP=PROCESS:DIR` in sweet-native-env saves every draw's attachments (make DIR writable for the process).

@@ -3910,3 +3910,42 @@ the one name out of the merged launchd.plist, so the lookup fails and the client
 `build/launchd-rollback-1227.payload`. fairplayd (davinci's culprit) is not in our job list at all.
 
 **Refuted:** dasd's `lastModulation` from 1970 (the phone has today's date).
+
+## Handoff 2026-12-27, evening (work stopped at the user's request)
+
+**On the phone now:** `boot` = kernel 2167 (run 52091863581, `build/perf/k2167.img` `8fafee32...5509`), Metal run 52092678825,
+wland run 52093598721 (`b24a373e...`), A71Island 52084120851. iOS is up, display off, 31 %, +195 mA in the last sample
+(+37 and +87 earlier with the display off, -610 and -1040 in use). Nothing is building, nothing is half installed.
+Rollbacks: `build/perf/k2166.img`, `build/metal-52087038573.payload`, `/var/local/bin/wland.a71-0032` on the phone.
+
+**Icon squares: fixed (observed).** The draw dump led to a specialised `filter_blur` with one texture and sampler index 2:
+freedreno told the GPU the number of samplers = number of textures, so sampler 2 read as zeros.
+`mesa-freedreno-sampler-count.patch` counts the samplers a shader names. 27 freshly drawn icons and the first home page have
+no squares. That set (`fresh-nsamp`) is now the live icon cache; the old one is kept beside it as
+`com.apple.IconsCache.squares-1227`. Right after the restart Translate, Safari, TrollStore and a folder were blank; Safari
+came back within a minute, the second page was not looked at again. Glass flicker and the App Library were not checked.
+
+**Wi-Fi bars: real (observed).** 2167 and wland 0033 pass the live level: "apple80211: signal -70...-73 dBm" follows the radio
+and the status bar icon shows it. wland 0034 asks the modem as well; its first build broke Wi-Fi (requests sent inside
+packet handlers, nested receive over one static buffer; that cause is from the code). In the boot that installed the fixed
+build Wi-Fi was missing too: "exec wland" comes before "SWEET PAYLOAD: finished", so probably the old binary was still
+running. The next boot joined. Only one good boot so far.
+
+**Cellular bars: not done.** The modem answers (MPSS.AT.4.3.c3) and reports both SIM slots empty, so there is no level to
+show; without a card wland puts it in low power. `/var/local/cell.bars` holds `sim= reg= bars= rat= op=`, darwin notification
+`org.a71.cell`. Missing: A71Island has to publish it in SpringBoard. Plan: override `setData:` / `setVolatileData:` for
+`STTelephonyStatusDomainPublisher` only (they are inherited from `STStatusDomainPublisher`: add methods to the subclass, do
+not replace the base) and fill `STMutableTelephonyStatusDomainSIMInfo`. The values of `serviceState` and `dataNetworkType`
+still have to be read from SystemStatus. No tweak code was written.
+
+**Weather and News widgets: still empty.** Location Services was off; I switched it on in Settings. weatherd now
+stores a current location, but every forecast table, `geocodedLocation` and `availableDataSets` are empty, and
+the app shows "--" for saved cities too. So the location is no longer what stops it; why no data arrives is not known. Next: a boot with
+`sweetdtlog=weatherd` (packflash.sh takes it as an extra argument). News opens to its welcome page, "Continue" not pressed.
+An "Allow widgets from Maps to use your location?" question was left unanswered.
+
+**Also seen:** lskdd exits with -42660 over and over (112 times in this boot).
+
+**Not started:** the four speed measurements on this build, App Library redraw, glass flicker, changing the wallpaper from
+Settings, Battery glyph in Settings, black quarter in the wallpaper snapshot.
+**To clean up later:** test files in `/var/tmp` (`dd`, `cainfo`, `spin-*`, `*.sh`) and the extra `com.apple.IconsCache.*` folders.
