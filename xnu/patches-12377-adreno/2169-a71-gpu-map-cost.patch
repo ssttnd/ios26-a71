@@ -1,0 +1,182 @@
+2169: a GPU buffer map or unmap costs its own size, not a dozen walks over everything mapped.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 8f90efa..15f575b 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -20,6 +20,7 @@
+ #include "unixnu/NativeAdrenoUserClient.h"
+ extern "C" void proc_selfname(char *,int);
+ extern "C" volatile uint32_t native_adreno_wc_enabled;
++extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8];
+ extern "C" volatile uint32_t native_adreno_wc_audit[6];
+ extern "C" volatile uint32_t native_adreno_wc_distrusted;
+ extern "C" uint64_t native_adreno_publish_stats[3];
+@@ -611,6 +612,21 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+     (unsigned long)backend.vm->objectCount(),(unsigned long)backend.vm->spanCount(),
+     (unsigned long)backend.vm->spanCapacity(),backend.clock.now_us(backend.clock.cookie)-began,result);
+  }
++ if(selector==NativeAdrenoMethodBoMap && !result) {
++  /* 2169: where the time of the maps and unmaps goes: averages of the last 1024 maps, in us. */
++  static uint64_t last[2][8];
++  if(native_adreno_vm_phase_us[0][0]-last[0][0]>=1024) {
++   uint64_t d[2][8];
++   for(unsigned r=0;r<2;++r) {
++    for(unsigned i=0;i<8;++i) {const uint64_t now=native_adreno_vm_phase_us[r][i];d[r][i]=now-last[r][i];last[r][i]=now;}
++    if(!d[r][0])d[r][0]=1;
++   }
++   IOLog("SWEET RENDER: vm us: map check=%llu audit=%llu clean=%llu table=%llu insert=%llu kib=%llu | unmap audit=%llu "
++    "clean=%llu table=%llu erase=%llu retire=%llu\n",
++    d[0][5]/d[0][0],d[0][1]/d[0][0],d[0][2]/d[0][0],d[0][3]/d[0][0],d[0][4]/d[0][0],d[0][7]/1024/d[0][0],
++    d[1][1]/d[1][0],d[1][2]/d[1][0],d[1][3]/d[1][0],d[1][4]/d[1][0],d[1][5]/d[1][0]);
++  }
++ }
+  if((selector==NativeAdrenoMethodSubmit || selector==NativeAdrenoMethodSubmitResources) && !result)
+   proc_selfname(last_submitter,sizeof last_submitter);
+  if(selector==NativeAdrenoMethodSubmit) {
+diff --git a/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c b/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
+index b1ea245..01ada60 100644
+--- a/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
++++ b/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
+@@ -336,6 +336,7 @@ static ArmSmmu4KStatus region_metadata(const ArmSmmu4KLiveRegion *region,
+     const ArmSmmu4KResult *r=&region->state->tables;
+     if(r->root_physical!=shape.root_physical || r->mair!=shape.mair || r->table_pages!=shape.table_pages ||
+         r->start_level!=shape.start_level || r->upper_region!=shape.upper_region)return ArmSmmu4KArgument;
++    if(!aliases)return region->count && !region->ranges?ArmSmmu4KArgument:ArmSmmu4KSuccess;   /* 2169 */
+     size_t leaves=0;
+     status=validate_ranges_checked(region->arena,region->ranges,region->count,&leaves,aliases);if(status)return status;
+     return leaves==r->leaf_pages?ArmSmmu4KSuccess:ArmSmmu4KArgument;
+@@ -354,6 +355,7 @@ static ArmSmmu4KStatus context_metadata(const ArmSmmu4KContextConfig *context,
+             overlaps(a->config.table_physical,a->capacity_pages*PAGE,b->config.table_physical,b->capacity_pages*PAGE) ||
+             overlaps((uintptr_t)a->mapping,a->capacity_pages*PAGE,(uintptr_t)b->mapping,b->capacity_pages*PAGE))
+             return ArmSmmu4KOverlap;
++        if(!aliases)return ArmSmmu4KSuccess;   /* 2169 */
+         for(size_t i=0;i<lower->count;++i)if(touches_pool(&lower->ranges[i],b))return ArmSmmu4KOverlap;
+         for(size_t i=0;i<upper->count;++i)if(touches_pool(&upper->ranges[i],a))return ArmSmmu4KOverlap;
+         if(aliases && any_conflicting_alias(lower->arena,lower->ranges,lower->count,upper->ranges,upper->count))return ArmSmmu4KOverlap;
+@@ -401,9 +403,17 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+      * A whole-region walk read every descriptor of a 2 GiB aperture four times per update (int-143: 10 ms per buffer map). */
+     const int whole=(state->generation&63)==0;
+     r->whole_verification=whole?1u:0u;
+-    size_t leaves=0;
+-    status=validate_ranges_checked(a,before,count,&leaves,whole);if(status!=ArmSmmu4KSuccess)return status;
+-    if(leaves!=state->tables.leaf_pages)return ArmSmmu4KArgument;
++    /* 2169 (A71): with 30000 ranges mapped, every map and unmap still walked all of them a dozen times (here twice, in the metadata
++     * checks and in the alias classes), 1-3 ms each under the lock every submission needs. Each range was checked when it was added
++     * and nothing but these updates writes the table, so between two whole verifications the existing ranges are taken as they are:
++     * the changed addresses are still looked up in them below, and NativeAdrenoVm::preflight has compared the change's physical
++     * pages with every range of another cache class. */
++    size_t leaves=state->tables.leaf_pages;
++    if(whole) {
++        leaves=0;
++        status=validate_ranges_checked(a,before,count,&leaves,1);if(status!=ArmSmmu4KSuccess)return status;
++        if(leaves!=state->tables.leaf_pages)return ArmSmmu4KArgument;
++    } else if((count && !before) || leaves>a->config.leaf_budget)return ArmSmmu4KArgument;
+     /* The changes: sorted, disjoint, each valid; together within the leaf budget. */
+     size_t changed=0;
+     if(!changes)return ArmSmmu4KBadRange;
+@@ -424,7 +434,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+     }
+     if(map && changed>a->config.leaf_budget-leaves)return ArmSmmu4KBudget;
+     if(map && (any_conflicting_alias(a,changes,change_count,changes,change_count) ||
+-        any_conflicting_alias(a,changes,change_count,before,count)))return ArmSmmu4KOverlap;
++        (whole && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
+     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+         uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
+         if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
+index b54610c..917d465 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
+@@ -166,10 +166,10 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+     if((iova&4095) || iova<a->iova || iova-a->iova>=a->bytes || memory->bytes()>a->bytes-(iova-a->iova))
+         return kIOReturnBadArgument;
+     if(objects_>=NativeAdrenoVmMaxObjects || memory->spanCount()>capacity_-spanCount())return kIOReturnNoResources;
+-    for(size_t i=0;i<spanCount();++i) {
+-        /* Native addresses may end at 2^64; compare offsets in the region. */
+-        if((i<lower_count_)==!upper && iova<=ranges_[i].iova+(ranges_[i].bytes-1) &&
+-            ranges_[i].iova<=iova+(memory->bytes()-1))return kIOReturnBusy;
++    /* 2169: the region's ranges are sorted and disjoint: only the first one that ends behind the new start can overlap. */
++    {
++        const size_t i=firstAfter(iova,upper);
++        if(i<(upper?spanCount():lower_count_) && ranges_[i].iova<=iova+(memory->bytes()-1))return kIOReturnBusy;
+     }
+     if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
+     uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
+@@ -188,9 +188,7 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+      * uses it. Index the smaller side and query the other in O(log n); neither
+      * the resource spans nor the actual page tables are modified here. */
+     const unsigned mine=aliasClass(permissions,writeback,shareability);
+-    size_t other=0;
+-    for(size_t i=0;i<spanCount();++i)
+-        if(aliasClass(ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability)!=mine)++other;
++    const size_t other=spanCount()-class_spans_[mine&15u];
+     if(!other)return kIOReturnSuccess;
+     const bool indexNew=memory->spanCount()<=other;
+     const size_t smaller=indexNew?memory->spanCount():other;
+@@ -224,17 +222,41 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+ }
+ NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
+ {if(handle && mappings_)for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i)if(mappings_[i].handle==handle && mappings_[i].memory)return &mappings_[i];return nullptr;}
++/* 2169: index of the region's first range whose end is above iova; the region's end when there is none. */
++size_t NativeAdrenoVm::firstAfter(uint64_t iova,unsigned upper) const
++{
++    size_t low=upper?lower_count_:0,high=upper?spanCount():lower_count_;
++    while(low<high) {
++        const size_t mid=low+(high-low)/2;
++        if(ranges_[mid].iova+(ranges_[mid].bytes-1)<iova)low=mid+1;else high=mid;
++    }
++    return low;
++}
+ /* The n ranges just past the table's end (one mapping's spans, consecutive in IOVA and all in one gap) take their sorted place. */
+ void NativeAdrenoVm::insert(size_t n,unsigned upper)
+ {
+     const size_t count=spanCount();
+-    size_t at=0;while(at<count && ranges_[at].iova<ranges_[count].iova)++at;
+-    reverse(ranges_+at,ranges_+count);reverse(ranges_+count,ranges_+count+n);reverse(ranges_+at,ranges_+count+n);
++    if(!n)return;
++    const size_t at=firstAfter(ranges_[count].iova,upper);
++    class_spans_[aliasClass(ranges_[count].permissions,ranges_[count].writeback,ranges_[count].shareability)&15u]+=n;
++    if(at<count) {
++        if(n<=(capacity_-count)/2) {
++            /* 2169: by way of the table's free end, one pass over what lies behind instead of two of swaps */
++            ArmSmmu4KRange *const parked=ranges_+capacity_-n;
++            memcpy(parked,ranges_+count,n*sizeof(*ranges_));
++            memmove(ranges_+at+n,ranges_+at,(count-at)*sizeof(*ranges_));
++            memcpy(ranges_+at,parked,n*sizeof(*ranges_));
++        } else {
++            reverse(ranges_+at,ranges_+count);reverse(ranges_+count,ranges_+count+n);reverse(ranges_+at,ranges_+count+n);
++        }
++    }
+     if(upper)upper_count_+=n;else lower_count_+=n;
+ }
+ void NativeAdrenoVm::erase(size_t at,size_t n,unsigned upper)
+ {
+     const size_t count=spanCount();
++    if(!n)return;
++    class_spans_[aliasClass(ranges_[at].permissions,ranges_[at].writeback,ranges_[at].shareability)&15u]-=n;
+     memmove(ranges_+at,ranges_+at+n,(count-at-n)*sizeof(*ranges_));
+     if(upper)upper_count_-=n;else lower_count_-=n;
+ }
+@@ -296,7 +318,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+     clock.lap(1,2);
+     /* The mapping's spans are consecutive in the table; unmap them in one transaction. */
+     const size_t spans=record->spans;
+-    size_t at=0;while(at<spanCount() && ranges_[at].iova!=record->iova)++at;
++    const size_t at=firstAfter(record->iova,upper);
+     if(spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
+     for(size_t i=0;i<spans;++i) {
+         const auto &span=record->memory->spans()[i];
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
+index 2983dcf..ac8976d 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
+@@ -61,6 +61,8 @@ class NativeAdrenoVm final {
+     ArmSmmu4KStatus observeStreamsOnly() const;
+     ArmSmmu4KStatus observeCheap();
+     unsigned since_audit_=0;
++    size_t class_spans_[16]{};   /* 2169: how many of the ranges are in each alias class */
++    size_t firstAfter(uint64_t iova,unsigned upper) const;
+     IOReturn fail(ArmSmmu4KStatus);
+     Mapping *find(uint64_t);
+     void insert(size_t,unsigned);
