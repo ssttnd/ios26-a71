@@ -1,0 +1,61 @@
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index fcc002a..ef18e79 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -248,12 +248,25 @@ static int smp2p_create(void)
+ 	return 0;
+ }
+ 
++/*
++ * A71 (0032): a shared memory item stays where it was allocated, over a modem restart too. The main loop looked for the
++ * modem's item twice a round, a system call for every word of every item before it, and then read the entry's name a
++ * system call a byte: half a CPU at the low clock. Its address is looked for until it is found.
++ */
++static uint64_t smp2p_in_item(void)
++{
++	static uint64_t found;
++	uint32_t sz;
++	if (!found && smem_get(SMEM_HOST_MODEM, SMP2P_IN, &found, &sz))
++		found = 0;
++	return found;
++}
++
+ /* Address of the value of the modem's inbound entry NAME (0 = found). */
+ static int smp2p_in_entry(const char *name, uint64_t *va)
+ {
+-	uint64_t pa;
+-	uint32_t sz;
+-	if (smem_get(SMEM_HOST_MODEM, SMP2P_IN, &pa, &sz))
++	uint64_t pa = smp2p_in_item();
++	if (!pa)
+ 		return -1;
+ 	uint32_t n = rd32(pa + 12) >> 16;
+ 	for (uint32_t i = 0; i < n && i < 16; i++) {
+@@ -288,11 +301,15 @@ static int smp2p_in_value(const char *name, uint32_t *v)
+ static uint32_t modem_state = 0xffffffff;
+ static void smp2p_service(void)
+ {
++	static uint64_t looked, state_at;	/* A71 (0032): every 5 ms at most; the entry's address is kept */
+ 	uint64_t ip;
+ 	uint32_t sz, v;
++	if (looked && link_ms() - looked < 5)
++		return;
++	looked = link_ms();
+ 	if (!smp2p_out_pa && smem_get(SMEM_HOST_MODEM, SMP2P_OUT, &smp2p_out_pa, &sz))
+ 		return;
+-	if (smem_get(SMEM_HOST_MODEM, SMP2P_IN, &ip, &sz) == 0) {
++	if ((ip = smp2p_in_item()) != 0) {
+ 		uint32_t want = (rd32(ip + 16) & 1) ? 2 : 0;
+ 		if ((rd32(smp2p_out_pa + 16) & 2) != want) {
+ 			wr32(smp2p_out_pa + 16, (rd32(smp2p_out_pa + 16) & ~2u) | want);
+@@ -300,7 +317,9 @@ static void smp2p_service(void)
+ 			printf("smp2p: restart %s\n", want ? "acked" : "ack cleared");
+ 		}
+ 	}
+-	if (smp2p_in_value("slave-kernel", &v) == 0 && v != modem_state) {
++	if (!state_at && smp2p_in_entry("slave-kernel", &state_at))
++		state_at = 0;
++	if (state_at && (v = rd32(state_at)) != modem_state) {
+ 		printf("[%6llu] smp2p: modem state %x%s%s%s%s\n", (unsigned long long)link_ms(), v, v & 1 ? " ERR-FATAL" : "", v & 2 ? " ready" : "",
+ 		       v & 4 ? " handover" : "", v & 8 ? " stop-ack" : "");
+ 		modem_state = v;
