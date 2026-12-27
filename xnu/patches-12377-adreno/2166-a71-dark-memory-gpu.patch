@@ -1,0 +1,222 @@
+2166: with the display off the memory, the GPU and its rails go down as well.
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index ceacdf5..d290855 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -76,6 +76,7 @@ extern int sweet_rpmh_arc_probe(const char *res);
+ extern int sweet_rpmh_arc_read(const char *res);
+ extern int sweet_rpmh_arc_require(const char *res, unsigned minimum);
+ extern int sweet_rpmh_arc_raise(const char *res, unsigned target_vlvl);
++extern int sweet_rpmh_arc_floor(const char *res, unsigned vlvl);  /* 2166 */
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_adreno_level_vote(unsigned level, uint32_t *vote, unsigned *mx_level);
+ void sweet_gpu_probe(void);
+@@ -380,6 +381,40 @@ sweet_gpu_clock_regs(const char *tag)
+ 	    (cfg >> 8) & 7, cfg & 0x1f, sweet_gpucc_read(0x1024), sweet_gpucc_read(0x1028));
+ }
+ 
++/*
++ * 2166: the GMU at the top performance index and our floors under gfx and mx held both rails at TURBO with nothing on the
++ * screen. Down: index 1 first, then the floors as the bootloader left them (gfx off, mx 321: the state this GPU came up
++ * in). Up: the floors first. Work queued meanwhile runs at 267 MHz.
++ */
++static vm_offset_t sweet_gpu_top_gmu;
++int sweet_gpu_power_low(int low);
++int
++sweet_gpu_power_low(int low)
++{
++	if (!sweet_gpu_top_gmu || a618_gpu_level_count < 2) {
++		return EAGAIN;
++	}
++	const unsigned top = a618_gpu_level_count - 1;
++	const struct a618_io gmu_io = {(void *)sweet_gpu_top_gmu,
++	    sweet_adreno_read, sweet_adreno_write, sweet_adreno_delay};
++	int error;
++	if (low) {
++		error = a618_gmu_dcvs(&gmu_io, 1);
++		if (!error) {
++			error = sweet_rpmh_arc_floor("gfx.lvl", 1);
++		}
++		if (!error) {
++			error = sweet_rpmh_arc_floor("mx.lvl", 321);
++		}
++		return error;
++	}
++	error = sweet_rpmh_arc_raise("mx.lvl", sweet_gpu_opp_mx[top] + 1);
++	if (!error) {
++		error = sweet_rpmh_arc_raise("gfx.lvl", (a618_gpu_levels[top].vote >> 16) + 1);
++	}
++	return error ? error : a618_gmu_dcvs(&gmu_io, top + 1);
++}
++
+ static void
+ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ {
+@@ -408,6 +443,9 @@ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ 	printf("SWEET ADRENO: DCVS perf index %u (%u kHz, gfx vlvl %u, mx vlvl %u) errno=%d; GX clock measured=%u kHz\n",
+ 	    top + 1, a618_gpu_levels[top].khz, gfx_vlvl, mx_vlvl, error, after);
+ 	sweet_gpu_clock_regs("after DCVS");
++	if (!error) {
++		sweet_gpu_top_gmu = gmu;        /* 2166 */
++	}
+ 	if (error && error != ETIMEDOUT) {
+ 		/* Firmware refused: request the proven bring-up index again. */
+ 		int back = a618_gmu_dcvs(&gmu_io, 1);
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 11a448b..69dd051 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -1073,6 +1073,40 @@ out:
+ 	return error;
+ }
+ 
++/*
++ * 2166: the APPS floor of gfx.lvl or mx.lvl at exactly this level, downwards too. Only for the way back to the floors the
++ * bootloader left, once the GMU has been told the lowest performance index (sweet_gpu.c, sweet_gpu_power_low).
++ */
++int sweet_rpmh_arc_floor(const char *res, unsigned vlvl);
++int
++sweet_rpmh_arc_floor(const char *res, unsigned vlvl)
++{
++	if (!res || (strcmp(res, "gfx.lvl") && strcmp(res, "mx.lvl"))) {
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	struct rh_res found = {0};
++	uint32_t level[RH_ARC_MAX_LEVELS] = {0}, before = 0xffffffffu;
++	unsigned count = 0;
++	if (!rh_poisoned && rh_touch_ready) {
++		error = rh_arc_read_locked(res, &found, level, &count, &before);
++	}
++	if (!error) {
++		uint32_t selector = 0;
++		while (selector < count && level[selector] != vlvl) {
++			selector++;
++		}
++		const uint32_t offset = 0;
++		error = selector >= count ? ERANGE : before == selector ? 0 :
++		    rh_send_cmds(res, found.addr, 3u, &offset, &selector, 1, RH_ARC_TIMEOUT_US, NULL);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ /*
+  * QUSB2 PHY rails from the A71 live DT, at the Linux phy-msm-qusb-v2.c levels:
+  * vdd L4A 880 mV, vdda18 L11A 1800 mV, vdda33 L17A 3075 mV.
+@@ -1558,6 +1592,50 @@ sweet_rpmh_ddr_raise(void)
+ 	const int acv = sweet_rpmh_bcm_vote("ACV", 0, 8);
+ 	printf("SWEET DDR: memory bandwidth vote %u: MC0 %d, SH0 %d, ACV %d\n", vote, mc0, sh0, acv);
+ }
++
++/*
++ * 2166: the vote above kept the memory at its top speed day and night. With the display off 3 GB/s are asked for: enough
++ * for what runs then (the modem votes for itself). The unit of a vote is in the command DB, as Linux's bcm-voter reads it.
++ */
++int sweet_rpmh_ddr_low(int low);
++int
++sweet_rpmh_ddr_low(int low)
++{
++	static uint32_t calm[2];
++	static const char *const bcm[2] = { "MC0", "SH0" };
++	uint32_t on = 1, vote = 0x3fff;
++	PE_parse_boot_argn("sweetddr", &on, sizeof(on));
++	PE_parse_boot_argn("sweetddrvote", &vote, sizeof(vote));
++	if (!on || vote == 0 || vote > 0x3fff) {
++		return 0;
++	}
++	int error = 0;
++	for (unsigned i = 0; i < 2 && !error; i++) {
++		if (calm[i] == 0) {
++			if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++				return EBUSY;
++			}
++			struct rh_res found = {0};
++			error = rh_poisoned ? EIO : rh_map();
++			if (!error) {
++				error = rh_lookup(bcm[i], RH_BCM, &found);
++			}
++			uint32_t unit = 0;
++			if (!error && found.aux_len >= 4) {
++				unit = rh_db16(found.aux) | (uint32_t)rh_db16(found.aux + 2) << 16;
++			}
++			__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++			const uint64_t v = unit ? 3000000000ULL / unit : 0;
++			if (error || v == 0) {
++				return error ? error : ENOTSUP;
++			}
++			calm[i] = v < vote ? (uint32_t)v : vote;
++			printf("SWEET DDR: %s unit %u: vote %u with the display off\n", bcm[i], unit, calm[i]);
++		}
++		error = sweet_rpmh_bcm_vote(bcm[i], low ? calm[i] : vote, low ? calm[i] : vote);
++	}
++	return error;
++}
+ #endif
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 85f0712..ec00373 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -291,14 +291,55 @@ sweet_gov_row(unsigned d, uint64_t khz)
+ 	return sweet_osm_best[d];
+ }
+ 
++/*
++ * 2166: the rest of what the interface needs and a dark screen does not: the memory's top speed and the GPU's. Done here,
++ * in a thread of its own, since every vote is waited for. sweetdarkpower=0: never; 1: the memory; 2: the GPU; 3: both.
++ */
++extern "C" int sweet_rpmh_ddr_low(int low);
++extern "C" int sweet_gpu_power_low(int low);
++
++static void
++sweet_dark_power(int low)
++{
++	static int what = -1, ddr, gpu;
++	if (what < 0) {
++		int v = 3;
++		PE_parse_boot_argn("sweetdarkpower", &v, sizeof(v));
++		what = v;
++	}
++	int e = 0, g = 0;
++	for (int i = 0; (what & 1) && ddr != low && i < 5; i++) {
++		if ((e = sweet_rpmh_ddr_low(low)) == 0) {
++			ddr = low;
++		} else {
++			IOSleep(2);
++		}
++	}
++	for (int i = 0; (what & 2) && gpu != low && i < 5; i++) {
++		if ((g = sweet_gpu_power_low(low)) == 0) {
++			gpu = low;
++		} else {
++			IOSleep(2);
++		}
++	}
++	if (what) {
++		IOLog("SWEET POWER: display %s: memory %d, GPU %d\n", low ? "off" : "on", e, g);
++	}
++}
++
+ static void
+ sweet_gov_thread(void *arg __unused, wait_result_t w __unused)
+ {
++	int dark = 0;
+ 	uint64_t idle0[8] = {0}, at0 = 0, half = 0, said = 0, low_time = 0, looks = 0;
+ 	uint32_t down[2] = {0, 0};
+ 	nanoseconds_to_absolutetime(500000000ULL, &half);
+ 	for (;;) {
+-		IOSleep(sweet_gov_dark ? 500 : 20);
++		IOSleep(sweet_gov_dark ? 40 : 20);
++		if (dark != (sweet_gov_dark != 0)) {
++			dark = !dark;
++			sweet_dark_power(dark);
++		}
+ 		if (sweet_gov_dark) {
+ 			at0 = 0;
+ 			continue;
