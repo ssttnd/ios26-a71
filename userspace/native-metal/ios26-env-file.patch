@@ -1,0 +1,15 @@
+Let /var/local/sweet-native-env set SWEET_* (this driver) and RB_* (RenderBox) as well.
+
+diff --git a/userspace/native-metal/transport/sweet_drm.cpp b/userspace/native-metal/transport/sweet_drm.cpp
+index 3e672f1..b729465 100644
+--- a/userspace/native-metal/transport/sweet_drm.cpp
++++ b/userspace/native-metal/transport/sweet_drm.cpp
+@@ -949,7 +949,7 @@ static void load_debug_environment() {
+         char *eq=strchr(line,'=');
+         if(!eq || line[0]=='#')continue;
+         *eq=0;
+-        if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8)) {
++        if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8) && strncmp(line,"SWEET_",6) && strncmp(line,"RB_",3)) {
+             fprintf(stderr,"SweetNativeMetal: env file ignores %s\n",line);continue;
+         }
+         setenv(line,eq+1,1);

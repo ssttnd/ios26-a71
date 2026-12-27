@@ -66,6 +66,7 @@ jobs:
           git -C redmi fetch -q --depth 1 https://github.com/DC28088/ios-sweet.git "$REDMI_SHA"
           git -C redmi checkout -q --detach FETCH_HEAD
           git -C redmi apply "$GITHUB_WORKSPACE/userspace/native-metal/ios26-bo-pool-pressure.patch"
+          git -C redmi apply "$GITHUB_WORKSPACE/userspace/native-metal/ios26-env-file.patch"
           cat >> redmi/tools/prepare-sweet-native-metal.py <<'PY'
 
           if __name__ == '__main__':
