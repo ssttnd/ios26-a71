@@ -16,7 +16,12 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # whichever kind of Mac is free first: arm64 ones are sometimes not to be had for 15 minutes
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       NAMI_SHA: "634442d925cf9581f2867519025b7fb77ec3cccb"
@@ -76,7 +81,7 @@ jobs:
           IOS_CC="$PWD/bin/ios-cc" MESA=1 HMETAL_HOST_TESTS=0 sh nami/metal/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: adreno-metal
+          name: adreno-metal-${{ matrix.os }}
           path: |
             nami/metal/out/bench
             nami/metal/out/hakios-metal-probe
