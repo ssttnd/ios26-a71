@@ -1,0 +1,133 @@
+--- a/userland/src/SweetNativeDrawLog.inc
++++ b/userland/src/SweetNativeDrawLog.inc
+@@ -1397,3 +1397,117 @@ native_drawlog_detail(unsigned seq, const void *render, id color0, unsigned star
+ 		}
+ 	}
+ }
++
++/* SWEET_DRAW_DUMP=PROCESS:DIR (sweet-native-env): what each draw of that process leaves in its colour attachments, for
++ * finding the draw that goes wrong. DIR/index.txt has a line per draw, DIR/data.bin the pixels the lines point into (a
++ * texture is written again only when it changed). 700 draws and 200 MB at most. */
++static FILE *native_dump_index, *native_dump_data;
++static struct { const void *texture; uint32_t hash; } native_dump_seen[512];
++
++static unsigned
++native_dump_bytes(unsigned fmt)
++{
++	switch (fmt) {
++	case 1: case 10: return 1;
++	case 25: case 30: return 2;
++	case 55: case 65: case 70: case 71: case 80: case 81: case 90: case 92: return 4;
++	case 105: case 115: return 8;
++	case 125: return 16;
++	default: return 0;
++	}
++}
++
++static void
++native_dump_texture(const char *what, unsigned slot, id t)
++{
++	if (t == nil)
++		return;
++	const unsigned fmt = (unsigned)[t pixelFormat], w = (unsigned)[t width], h = (unsigned)[t height];
++	const unsigned bpp = native_dump_bytes(fmt);
++	fprintf(native_dump_index, " %s%u=%p:%u:%ux%u:", what, slot, (void *)t, fmt, w, h);
++	const size_t size = (size_t)w * h * bpp;
++	uint8_t *px = size && size <= 16u << 20 && [t sampleCount] <= 1 ? calloc(1, size) : NULL;
++	if (px == NULL) {
++		fprintf(native_dump_index, "unread");
++		return;
++	}
++	[t getBytes:px bytesPerRow:(size_t)w * bpp fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
++	uint32_t hash = 2166136261u;
++	for (size_t i = 0; i < size; i++)
++		hash = (hash ^ px[i]) * 16777619u;
++	unsigned at = (unsigned)(((uintptr_t)t >> 4) % 512);
++	for (unsigned i = 0; i < 512 && native_dump_seen[at].texture && native_dump_seen[at].texture != t; i++)
++		at = (at + 1) % 512;
++	const long pos = ftell(native_dump_data);
++	if (native_dump_seen[at].texture == t && native_dump_seen[at].hash == hash) {
++		fprintf(native_dump_index, "same");
++	} else if (pos > 200l << 20) {
++		fprintf(native_dump_index, "full");
++	} else {
++		native_dump_seen[at].texture = t;
++		native_dump_seen[at].hash = hash;
++		fwrite(px, 1, size, native_dump_data);
++		fprintf(native_dump_index, "%ld", pos);
++	}
++	free(px);
++}
++
++static bool
++native_dump_wanted(void)
++{
++	static dispatch_once_t once;
++	static unsigned left;
++	dispatch_once(&once, ^{
++		const char *v = getenv("SWEET_DRAW_DUMP"), *name = getprogname();
++		const size_t n = name ? strlen(name) : 0;
++		if (v == NULL || n == 0 || strncmp(v, name, n) || v[n] != ':')
++			return;
++		char path[512];
++		snprintf(path, sizeof(path), "%s/index.txt", v + n + 1);
++		native_dump_index = fopen(path, "w");
++		snprintf(path, sizeof(path), "%s/data.bin", v + n + 1);
++		native_dump_data = fopen(path, "w");
++		left = native_dump_index && native_dump_data ? 700 : 0;
++		fprintf(stderr, "SweetNativeMetal: draw dump to %s: %s\n", v + n + 1, left ? "on" : "cannot be written");
++	});
++	return left != 0 && left-- != 0;
++}
++
++static void
++native_dump_draw(const void *render, const void *cb, int rc, id const *colors, unsigned ncolors, id const *textures,
++                 unsigned ntextures, id const *fbufs, const size_t *foffs, unsigned nfb, unsigned primitive,
++                 unsigned count, unsigned instances, const unsigned *scissor)
++{
++	static unsigned seq;
++	struct native_drawlog_name nm = { render };
++	pthread_mutex_lock(&native_drawlog_lock);
++	const struct native_drawlog_name *e = native_drawlog_slot(render, false);
++	if (e)
++		nm = *e;
++	pthread_mutex_unlock(&native_drawlog_lock);
++	for (char *c = nm.label; *c; c++)
++		if (*c == ' ')
++			*c = '_';
++	fprintf(native_dump_index, "%u rc=%d cb=%p render=%p %s %s %s prim=%u count=%u inst=%u scissor=%u,%u,%u,%u", ++seq, rc,
++	        cb, render, nm.label[0] ? nm.label : "-", nm.vfn[0] ? nm.vfn : "-", nm.ffn[0] ? nm.ffn : "-", primitive, count,
++	        instances, scissor[0], scissor[1], scissor[2], scissor[3]);
++	for (unsigned i = 0; i < ntextures; i++)
++		native_dump_texture("t", i, textures[i]);
++	for (unsigned i = 0; i < ncolors; i++)
++		native_dump_texture("c", i, colors[i]);
++	for (unsigned i = 0; i < nfb && i < 4; i++) {
++		if (fbufs[i] == nil)
++			continue;
++		const uint8_t *base = (const uint8_t *)[fbufs[i] contents];
++		const size_t len = (size_t)[fbufs[i] length];
++		if (base == NULL || foffs[i] >= len)
++			continue;
++		const size_t n = len - foffs[i] < 320 ? len - foffs[i] : 320;
++		fprintf(native_dump_index, " f%u=", i);
++		for (size_t k = 0; k < n; k++)
++			fprintf(native_dump_index, "%02x", base[foffs[i] + k]);
++	}
++	fputc('\n', native_dump_index);
++	fflush(native_dump_index);
++	fflush(native_dump_data);
++}
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -4602,6 +4602,10 @@ done:
+ 		native_glass_pixels("before", work->color, work->colorCount, work->textures, work->textureCount,
+ 		                    work->nativeScissor, work->nativeFlags);
+ 	const int native_draw_rc = mesa.render_draw([work->render render], &draw, why, size);
++	if (native_dump_wanted())
++		native_dump_draw([work->render render], self, native_draw_rc, work->color, work->colorCount, work->textures,
++		                 work->textureCount, work->buffers, work->bufferOffsets, work->count, (unsigned)work->primitive,
++		                 (unsigned)work->vertexCount, (unsigned)work->instanceCount, work->nativeScissor);
+ 	native_xrg_clear();
+ 	if (probe_glass && native_draw_rc == 0)
+ 		native_glass_pixels("after", work->color, work->colorCount, work->textures, work->textureCount,
