@@ -1,0 +1,189 @@
+--- a/userland/src/SweetNativeLibrary.inc
++++ b/userland/src/SweetNativeLibrary.inc
+@@ -10,15 +10,21 @@
+     NSString *_nativeName;
+     NSUInteger _nativeType;
+     NSArray *_nativeConstants;
++    id _nativeOwner;    /* the library and the constant values it came from: native_apple_function */
++    id _nativeValues;
+ }
+ @end
+ @interface SweetNativeLibrary : NSObject {
++@public
++    id _nativeApple;          /* Metal's own library of the same data, made when a stitched one needs it */
++    NSDictionary *_nativeStitched;   /* a stitched library: name -> @[type, AIR]; no metallib data then */
+     id _nativeDevice;
+     NSData *_nativeData;
+     struct rwa_library *_nativeLibrary;
+     NSString *_nativeLabel;
+ }
+ - (id)initWithDevice:(id)device data:(NSData *)data error:(NSError **)error;
++- (id)initWithDevice:(id)device stitched:(NSDictionary *)functions;
+ @end
+ static NSError *native_error(const char *why) {
+     return [NSError errorWithDomain:@"SweetNativeMetal" code:1
+@@ -58,7 +64,7 @@ static unsigned native_constant_bytes(NSUInteger type) {
+     Protocol *p=objc_getProtocol("MTLFunction");if(p)class_addProtocol(self,p);
+ }
+ - (void)dealloc { NATIVE_OBJECT_LOCK; 
+-    [_nativeDevice release];[_nativeAIR release];[_nativeName release];[_nativeConstants release];[super dealloc];
++    [_nativeDevice release];[_nativeAIR release];[_nativeName release];[_nativeConstants release];[_nativeOwner release];[_nativeValues release];[super dealloc];
+ }
+ - (id)device { NATIVE_OBJECT_LOCK; return _nativeDevice;}
+ - (NSString *)name { NATIVE_OBJECT_LOCK; return _nativeName;}
+@@ -89,8 +95,13 @@ static unsigned native_constant_bytes(NSUInteger type) {
+     if(!_nativeLibrary){if(error)*error=native_error(why);[self release];return nil;}
+     _nativeData=[data copy];_nativeDevice=[device retain];if(error)*error=nil;return self;
+ }
++- (id)initWithDevice:(id)device stitched:(NSDictionary *)functions {
++    self=[super init];if(!self)return nil;
++    _nativeStitched=[functions copy];_nativeDevice=[device retain];return self;
++}
+ - (void)dealloc { NATIVE_OBJECT_LOCK; 
+-    rwa_library_close(_nativeLibrary);[_nativeData release];[_nativeDevice release];[_nativeLabel release];[super dealloc];
++    [_nativeApple release];[_nativeStitched release];
++    if(_nativeLibrary)rwa_library_close(_nativeLibrary);[_nativeData release];[_nativeDevice release];[_nativeLabel release];[super dealloc];
+ }
+ - (id)device { NATIVE_OBJECT_LOCK; return _nativeDevice;}
+ - (NSString *)label { NATIVE_OBJECT_LOCK; return _nativeLabel;}
+@@ -98,6 +109,7 @@ static unsigned native_constant_bytes(NSUInteger type) {
+ - (NSUInteger)type { NATIVE_OBJECT_LOCK; return 0;}
+ - (NSString *)installName { NATIVE_OBJECT_LOCK; return nil;}
+ - (NSArray *)functionNames { NATIVE_OBJECT_LOCK; 
++    if(_nativeStitched)return [_nativeStitched allKeys];
+     NSMutableArray *names=[NSMutableArray array];
+     for(unsigned i=0;i<rwa_library_count(_nativeLibrary);i++) {
+         const char *n=rwa_library_name(_nativeLibrary,i);
+@@ -110,10 +122,12 @@ static unsigned native_constant_bytes(NSUInteger type) {
+ }
+ - (id)newFunctionWithName:(NSString *)name constantValues:(id)values error:(NSError **)error { NATIVE_OBJECT_LOCK; 
+     if(!name){if(error)*error=native_error("function name is nil");return nil;}
+-    unsigned found=rwa_library_count(_nativeLibrary);
++    unsigned found=_nativeStitched?0:rwa_library_count(_nativeLibrary);
+     for(unsigned i=0;i<found;i++)if(!strcmp(rwa_library_name(_nativeLibrary,i),[name UTF8String])){found=i;break;}
+     const void *bytes=NULL;size_t size=0;unsigned type=0;
+-    if(!name || rwa_library_function(_nativeLibrary,found,&bytes,&size,&type)) {
++    NSArray *stitched=[_nativeStitched objectForKey:name];
++    if(stitched){type=[stitched[0] unsignedIntValue];bytes=[stitched[1] bytes];size=[stitched[1] length];}
++    else if(_nativeStitched || rwa_library_function(_nativeLibrary,found,&bytes,&size,&type)) {
+         if(error)*error=native_error("function absent or not an executable vertex/fragment/compute entrypoint");return nil;
+     }
+     NSMutableArray *constants=[NSMutableArray array];
+@@ -157,6 +171,7 @@ static unsigned native_constant_bytes(NSUInteger type) {
+     }
+     SweetNativeFunction *f=[SweetNativeFunction new];f->_nativeDevice=[_nativeDevice retain];
+     f->_nativeAIR=[[NSData alloc] initWithBytes:bytes length:size];f->_nativeName=[name copy];
++    f->_nativeOwner=[self retain];f->_nativeValues=[values copy];
+     f->_nativeType=type;f->_nativeConstants=[constants copy];if(error)*error=nil;return f;
+ }
+ - (void)newFunctionWithName:(NSString *)name constantValues:(id)values completionHandler:(void (^)(id,NSError *))handler { NATIVE_OBJECT_LOCK; 
+@@ -323,3 +338,84 @@ static NSArray *native_link(struct rwa_device *device,id linked,unsigned stage,c
+     if(count)rw_print("pipeline stage %u links %u visible function(s), first %s\n",stage,count,fns[0].name);
+     return order;
+ }
++
++/*
++ * A71: stitched libraries. CoreImage builds every filter as a graph of [[stitchable]] functions and asks for
++ * -newLibraryWithStitchedDescriptor:. _MTLDevice's own method hashes each function's bitcode (-bitCodeHash, a pointer our
++ * functions do not have: a NULL read) and has MTLCompilerService link the graph into AIR. So the graph goes to Metal with
++ * Metal's own function objects, made of the same metallib, and the AIR of the result comes back into a library of ours.
++ */
++static Class native_apple_device_class(id device) {
++    Class c=object_getClass(device);
++    while(c && strcmp(class_getName(c),"_MTLDevice"))c=class_getSuperclass(c);
++    return c;
++}
++static NSData *native_plain_data(id object) {
++    if([object isKindOfClass:[NSData class]])return object;
++    if(object && !strncmp(class_getName([object class]),"OS_dispatch_data",16)) {
++        const void *bytes=NULL;size_t size=0;
++        dispatch_data_t map=dispatch_data_create_map((dispatch_data_t)object,&bytes,&size);
++        NSData *copy=size?[NSData dataWithBytes:bytes length:size]:nil;
++        dispatch_release(map);return copy;
++    }
++    return nil;
++}
++/* Metal's own function for one of ours, retained */
++static id native_apple_function(id device,SweetNativeFunction *f,NSError **error) {
++    SweetNativeLibrary *owner=(SweetNativeLibrary *)f->_nativeOwner;
++    if(!owner){if(error)*error=native_error("a function without its library");return nil;}
++    @synchronized(owner) {
++        if(!owner->_nativeApple) {
++            NSData *data=owner->_nativeStitched?nil:owner->_nativeData;
++            if(!data){if(error)*error=native_error("a stitched function is stitched again");return nil;}
++            dispatch_data_t d=dispatch_data_create([data bytes],[data length],NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++            struct objc_super up={device,native_apple_device_class(device)};
++            owner->_nativeApple=((id (*)(struct objc_super *,SEL,dispatch_data_t,NSError **))objc_msgSendSuper)
++                (&up,@selector(newLibraryWithData:error:),d,error);
++            dispatch_release(d);
++            if(!owner->_nativeApple)return nil;
++        }
++    }
++    return f->_nativeValues?[owner->_nativeApple newFunctionWithName:f->_nativeName constantValues:f->_nativeValues error:error]
++                           :[owner->_nativeApple newFunctionWithName:f->_nativeName];
++}
++static id native_stitched_library(id device,id descriptor,NSError **error) {
++    static unsigned told;
++    NSError *why=nil;
++    id mine=[[descriptor copy] autorelease];
++    NSMutableArray *functions=[NSMutableArray array];
++    for(id f in [descriptor functions]) {
++        id apple=[f isKindOfClass:[SweetNativeFunction class]]?native_apple_function(device,(SweetNativeFunction *)f,&why):[f retain];
++        if(!apple) {
++            rw_print("stitched library: function %s: %s\n",[[f name] UTF8String]?:"?",[[why localizedDescription] UTF8String]?:"nil");
++            if(error)*error=why?:native_error("a function of the graph has no Metal counterpart");
++            return nil;
++        }
++        [functions addObject:apple];[apple release];
++    }
++    [mine setFunctions:functions];
++    struct objc_super up={device,native_apple_device_class(device)};
++    id apple=((id (*)(struct objc_super *,SEL,id,NSError **))objc_msgSendSuper)
++        (&up,@selector(newLibraryWithStitchedDescriptor:error:),mine,&why);
++    if(!apple) {
++        rw_print("stitched library of %lu functions: %s\n",(unsigned long)[functions count],
++                 [[why localizedDescription] UTF8String]?:"nil");
++        if(error)*error=why;
++        return nil;
++    }
++    NSMutableDictionary *made=[NSMutableDictionary dictionary];
++    for(NSString *name in [apple functionNames]) {
++        id f=[apple newFunctionWithName:name];
++        NSData *air=[f respondsToSelector:@selector(bitcodeData)]?native_plain_data([(SweetNativeFunction *)f bitcodeData]):nil;
++        if([air length])made[name]=@[@([f functionType]),air];
++        else rw_print("stitched library: %s has no AIR to give\n",[name UTF8String]);
++        [f release];
++    }
++    if(__atomic_fetch_add(&told,1,__ATOMIC_RELAXED)<12)
++        rw_print("stitched library: %lu functions in, %lu out (%s)\n",(unsigned long)[functions count],
++                 (unsigned long)[made count],[[[made allKeys] firstObject] UTF8String]?:"none");
++    [apple release];
++    if(![made count]){if(error)*error=native_error("the stitched library has no function with AIR");return nil;}
++    if(error)*error=nil;
++    return [[SweetNativeLibrary alloc] initWithDevice:device stitched:made];
++}
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -1218,6 +1218,22 @@ static NSUInteger sweet_heap_texture_bytes(MTLTextureDescriptor *d)
+     if(!path){if(error)*error=native_error("bundle has no default.metallib");return nil;}
+     return [self newLibraryWithFile:path error:error];
+ }
++/* (no object lock: Metal's compiler service answers on another thread) */
++- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error {
++    return native_stitched_library(self,descriptor,error);
++}
++- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(void (^)(id,NSError *))handler {
++    id d=[descriptor copy];
++    void (^then)(id,NSError *)=[handler copy];
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++        @autoreleasepool {
++            NSError *e=nil;id l=native_stitched_library(self,d,&e);
++            if(then)then(l,e);
++            [l release];
++        }
++        [then release];[d release];
++    });
++}
+ - (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error { NATIVE_OBJECT_LOCK; 
+     (void)source;(void)options;if(error)*error=native_error("Metal source compilation is unavailable; supply AIR/metallib");return nil;
+ }
