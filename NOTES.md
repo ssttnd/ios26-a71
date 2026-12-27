@@ -3981,3 +3981,32 @@ and SSH come up 150-180 s after a reboot; do not take that for a failure), Metal
 the wallpaper gallery were refused a slot and crashed).
 **Kernel 2169** (run 52152631808): map and unmap no longer walk all spans a dozen times; the existing ranges are proved whole every
 64th update as before. New log line `SWEET RENDER: vm us:` gives the time per phase.
+
+## 2026-12-28 — kernel 2170, Maps, and why we are slower than the Mi 9T
+
+**On the phone:** kernel 2170 (CI 52158430552, `build/perf/k2170b.img`, VERIFY OK), Metal 52155785827, A71Island 52158170855.
+Fallback image: `build/perf/k2167-log2.img`.
+
+- **2170 (observed):** GPU addresses up to 10 GiB, 60 windows of 128 MiB. The first build (52155781830) booted without a GPU:
+  the table budget was smaller than the capacity rounded to 16K pages; fixed in `328c11e`. Now `GMU stage=9 finished errno=0`,
+  the wallpaper was there on the first boot (one boot only), Wi-Fi up. **Maps, Measure and Fitness open and stay open**, before they crashed.
+  Measure's camera picture is black; Weather widget "Unavailable" and News widget "No Stories" as before.
+- **Speed on 2170, first run after a boot (12 s per scene, frames/s per 5 s window):** pages 19-58, widgets 19-35, Control Center
+  20-30. Not better than 2167 in the busy windows. backboardd spends 12-19 ms of CPU per frame on encoding when a frame has
+  about 120 draws (about 0.1 ms per draw); single GPU waits reach 0.7-1.3 s.
+- **Cause (from the sources and the numbers above, not proved by an A/B):** our Metal bundle goes through Mesa's Gallium for
+  every draw. The Mi 9T port (HakiOS davinci, same SM7150/A618) and NamiOS (Pixel 5, A620) use `hakios-metal`, which writes the
+  command stream itself, renders in GMEM and caches state.
+- **NamiOS** (`DenialOfGravity/NamiOS`, clone in `research/namios`, ignored by git): its `metal/` is MIT, has a chip row for the
+  A618 and talks to the user client our kernel has (IOAcceleratorES type 0x4147, `NTNL` tunnel, ABI v1; same method numbers).
+  Its kernels answer more submit flags than ours (display/BO list); not checked yet whether the driver sends them by default.
+  Plan: build it in CI, try it with `hmbench` (`HMB_BUNDLE=`, no install; the program needs a name on the kernel's Metal list),
+  then add the plug-in name to the kernel (`MetalPluginName` = `NamiMetal`, class `NamiMetalDevice`) behind a boot argument.
+  Missing there: ASTC in hardware (decoded on the CPU). It is made for iOS 27.3; iOS 26 is untested.
+  Its `docs/gpu-perf-guide.md` and `docs/learnings/` are worth searching.
+- **Photos.** Opening a photo crashed because CoreImage asked for Apple2, got NO and used OpenGL. Worked around on the phone:
+  `/var/local/sweet-mtl-families` has `Photos 1002` and `Spotlight 1002`; the driver should answer it for every process.
+  The Library grid shows red noise. Observed with a draw dump: thumbnails are right in memory (ARGB order), the draw leaves only
+  random red. The translated shader looks right with all constants 0. Cause not known; needs the ir3 code from the phone.
+- **Do not fill the root volume.** It is 24 GB and 98 % full. A 145 MB dump of mine filled it: SpringBoard restarted, apps would
+  not launch, and launchd rebooted "to device recovery environment" (it came back to iOS by itself). Check `df -k /` first.
