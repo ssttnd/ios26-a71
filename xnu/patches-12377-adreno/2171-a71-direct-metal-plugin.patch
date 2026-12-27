@@ -1,0 +1,32 @@
+2171: sweetmetal=1 selects the direct Adreno Metal driver (NamiMetal.bundle); its limits are published as NamiGPUCaps.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index db6f89c..d3ba172 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -813,6 +813,25 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+   const char *plugin=native==1?"SweetNativeMetal":mtl==1?"NativeAdrenoMetal":"SweetMetal2";
+   provider->setProperty("MetalPluginName",plugin);
+   provider->setProperty("MetalPluginClassName",native==1?"SweetNativeMetalDevice":mtl==1?"SweetAdrenoMetalDevice":"SweetMTL2Device");
++  /* 2171: sweetmetal=1 names the direct Adreno driver (NamiMetal.bundle, hakios-metal over this same user client)
++   * instead; everything else that sweetmtl chooses stays. Its limits come from NamiGPUCaps. */
++  int direct=0;PE_parse_boot_argn("sweetmetal",&direct,sizeof direct);
++  if(direct==1) {
++   plugin="NamiMetal";
++   provider->setProperty("MetalPluginName",plugin);
++   provider->setProperty("MetalPluginClassName","NamiMetalDevice");
++  }
++  static const struct {const char *key;uint64_t value;unsigned bits;} caps[]={
++   {"chip-id",0x06010800,32},{"max-threads-per-threadgroup",1024,32},{"max-threadgroup-memory",32768,32},
++   {"min-linear-texture-alignment",64,32},{"sample-count-mask",0x16,32},{"max-buffer-length",256u<<20,64},
++   {"hw-feature-flags",0x1b,32},{"gmem-bytes",512u<<10,32},{"max-viewport-count",16,32}};   /* UBWC, XR10, non-uniform groups, 3D */
++  if(OSDictionary *d=OSDictionary::withCapacity(12)) {
++   for(const auto &c:caps)
++    if(OSNumber *number=OSNumber::withNumber(c.value,c.bits)) {d->setObject(c.key,number);number->release();}
++   if(OSString *name=OSString::withCString("Adreno 618")) {d->setObject("gpu-name",name);name->release();}
++   provider->setProperty("NamiGPUCaps",d);
++   d->release();
++  }
+   IOLog("SWEET RENDER: Metal plugin %s selected (sweetmtl=%d sweetnative=%d)\n",plugin,mtl,native);
+  } else IOLog("SWEET GLES: native A618 transport published; Metal discovery disabled for GLES boot\n");
+  provider->setProperty("model","Adreno 618");

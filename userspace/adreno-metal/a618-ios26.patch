@@ -1,0 +1,50 @@
+diff --git a/metal/bench/build.sh b/metal/bench/build.sh
+index 10c321a..ee9aae1 100755
+--- a/metal/bench/build.sh
++++ b/metal/bench/build.sh
+@@ -124,7 +124,7 @@ done
+ [ -f "$B/NamiMetal" ]
+ strip -x "$B/NamiMetal" 2>/dev/null || true
+ cp "$PLUGIN/Info.plist" "$B/Info.plist"
+-fix_ios27_macho "$B/NamiMetal" 1
++fix_ios27_macho "$B/NamiMetal" 0
+ sign_adhoc "$B/NamiMetal" || codesign -f -s - "$B" 2>/dev/null || true
+ nm -u "$B/NamiMetal" 2>/dev/null | grep -c . | sed 's/^/NamiMetal: undefined symbols: /' || true
+ # 4. host env-parser & GPU-caps unit tests + runtime env/install helpers
+diff --git a/metal/core/render_encode.cpp b/metal/core/render_encode.cpp
+index 91e4ddf..e4d4d4d 100644
+--- a/metal/core/render_encode.cpp
++++ b/metal/core/render_encode.cpp
+@@ -853,7 +853,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
+                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
+                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
+                 d.dword[3] = 0;
+-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
++                d.dword[4] = a6xx::chip().gmemBase + gmem->base[kt.fbTarget - 1u];
+                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
+             }
+diff --git a/metal/include/hakios-metal/a6xx_compute.hpp b/metal/include/hakios-metal/a6xx_compute.hpp
+index cd2afb4..1139755 100644
+--- a/metal/include/hakios-metal/a6xx_compute.hpp
++++ b/metal/include/hakios-metal/a6xx_compute.hpp
+@@ -932,6 +932,7 @@ struct ChipInfo {
+     uint32_t ubwcSwizzle;         // bank swizzle levels: bit0 level 1, bit1 level 2, bit2 level 3
+     uint32_t macrotileMode;       // 0 four channel, 1 eight channel
+     ChipMagic magic;
++    uint32_t gmemBase = 0;        // (a71) where the TP sees GMEM (Linux GMEM_BASE): 0 on the A650 family, 1 MiB before it
+ };
+ 
+ inline constexpr ChipInfo kChipA635{
+@@ -987,9 +988,10 @@ inline constexpr ChipInfo kChipA618{
+     32, 32, 16, 4, 1024, 1008, /*numVscPipes*/ 32,
+     /*hbb, swizzle, macrotile: Mesa 25.0.7 FD618 (__info7)*/ 14, 6, 0,
+     {/*PC_POWER_CNTL*/ 0, /*TPL1_DBG_ECO_CNTL*/ 0x00108000, /*GRAS_DBG_ECO_CNTL*/ 0x00000880, /*SP_CHICKEN_BITS*/ 0x00000430,
+-     /*UCHE_CLIENT_PF*/ 0x00000004, /*PC_MODE_CNTL*/ 0x1f, /*SP_DBG_ECO_CNTL*/ 0x0, /*RB_DBG_ECO_CNTL*/ 0x04100000,
++     /*UCHE_CLIENT_PF (KGSL)*/ 0x00000001, /*PC_MODE_CNTL*/ 0x1f, /*SP_DBG_ECO_CNTL*/ 0x0, /*RB_DBG_ECO_CNTL*/ 0x04100000,
+      /*RB_DBG_ECO_CNTL_blit*/ 0x04100000, /*HLSQ_DBG_ECO_CNTL*/ 0x00080000, /*RB_UNKNOWN_8E01*/ 0x00000001, /*VPC_DBG_ECO_CNTL*/ 0x0,
+      /*UCHE_UNKNOWN_0E12*/ 0x00000001},
++    /*gmemBase*/ 0x00100000,
+ };
+ 
+ // Adreno 640 (SM8150 / msmnile, Pixel 4 flame). UNVERIFIED on silicon (awaiting real Pixel 4 hardware testing).
