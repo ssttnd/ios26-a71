@@ -223,3 +223,17 @@ Confirm `SWEET FB: swap` shows a 1080×2340 source and destination before assess
   `TEXSTAT` (readback of the sampled blur texture).
 - Owner markers: volume-up presses appear as `SWEET KEYS: key=1` in the same USB log (key=2, volume down, has
   never been seen). Agreed code: one press = glass gone, two presses = glass visible.
+
+## Small tools and traps (2026-12)
+
+- `export MSYS_NO_PATHCONV=1` before `tools/a71-payload.py build` in Git Bash: without it `/usr/local/...` destinations
+  become `C:/Program Files/Git/...`. Items: `file:LOCAL=/dest@755`, `tree:DIR=/dest`.
+- Metal for iOS 26: `gh workflow run native-metal.yml -f ios26=true`. The transport (`sweet_drm.cpp`) also comes from the
+  pinned donor, not from `userspace/native-metal/transport`: change it with a patch applied in "Prepare the pinned iOS 26
+  renderer". wland: `gh workflow run wifi.yml`, patches in `userspace/wifi/patches`.
+- `/var/local/sweet-native-env`: KEY=VALUE for FD_, IR3_, MESA_, GALLIUM_, SWEET_ and RB_ names; check the log for
+  "env file sets" before believing a test.
+- `build/pstop.py` battery current and CPU per process over 40 s; `build/freshenv.sh NAME LINE...` (on the phone) renders
+  the icons anew with extra env lines and puts the active icon cache back; `build/isd2png.py` turns an icon cache into a
+  picture; `build/isl-install.sh RUN` installs A71Island. Never reset the active icon cache.
+- Keep the screen off when it is not needed: with it on, a PC port does not cover what the phone draws.

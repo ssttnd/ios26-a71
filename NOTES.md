@@ -3839,3 +3839,40 @@ only) is replaced by one build with 2147-2150. Next: pack with the arguments of 
 - **Kernels 2152-2155** in one build: CI `51829798415` (`928b06d`), not booted yet. 2154: a shutdown that hangs resets after
   30 s. 2155: `SWEET EXIT` lines for launchd's children (watchdogd and wifip2pd restart every 10 s). Run `51828011039` was
   cancelled on purpose.
+
+## 2026-12-27 — charging, sandbox answers, governor, SpringBoard hooks (kernels 2160-2165)
+
+**Charging (observed).** 2160 writes the USB input limit into the register the charger really uses (0x19): 500 -> 1000 mA
+asked. On the PC port the source sags (IVR, 0x13 = 08) at 1000...600 mA, so it settles at 500. iOS then drew everything the
+port gives: -60...-200 mA at 30 % with the screen off. The same cable in TWRP, screen off: +510...+526 mA. So the drain is
+ours: CPUs always at the top row (no governor in the iOS 26 kernel; 0198 `sweetpowersave` was only in the iOS 16 one),
+wland 22 % of a CPU, crash loops. Changes, **not measured on the phone yet**:
+- 2163: display off for 3 s -> both CPU groups and the L3 at the fastest row of the lowest voltage (A55 768 MHz, A76
+  806 MHz), vsync notices 20 a second (`sweetpowersave=0` off); after a sag 50 mA steps and a new try every 2 minutes.
+- wland 0031: rounds every 10 ms while the link is quiet (was 1 ms). Run 52083052726.
+- 2165: a governor with the display on (`sweetgov=0` off): top row for 0.5 s after a touch or while frames come closer
+  than 60 ms, else by load. After ios-hakios' davinci port (same SM7150).
+
+**Sandbox stand-in (2162, 2164).** 2162: op 4 / 0x42 give a container path (PlugInKit extensions died without it:
+MacinTalkAUSP, Spotlight indexers, photo picker; `sweetsbcont`). 2164: op 2 without an operation ("am I sandboxed?") is
+answered yes to a process whose entitlements name a profile (`sweetsbself`). Read from the code: `sandbox_check` returns
+the 64-bit word at args[0], which nothing wrote. MessagesBlastDoorService stops with "BlastDoor cannot run unsandboxed",
+wifip2pd exits every 10 s for the same reason. 2161: a Metal device for every app (`sweetmtlall`).
+
+**A wrong conclusion corrected.** `/var/local/sweet-native-env` accepted only FD_/IR3_/MESA_/GALLIUM_ names, so
+`SWEET_FBREAD_BARRIER` never reached the driver ("env file ignores ..." in the log). The earlier "a barrier before every
+framebuffer-reading draw changes nothing" was therefore **not tested**. `ios26-env-file.patch` lets SWEET_* and RB_*
+through. Guess to test: RenderBox's uber_fragment reads `[[color(1)]]`; ours puts a barrier only before the first such
+draw, davinci's plug-in before every one in sysmem, on top of FLUSH_PER_OVERLAP_AND_OVERWRITE (which Mesa sets here too).
+
+**research/davinci-src/full is the best reference for this phone** (same SoC, iOS 26/27): `docs/PORTING-NOTES.md`,
+`Documentation/boot-args.md`, `userland/userland/src/inject_sb.c`. Taken from it into A71Island (preference `Smooth`, a
+mask, default 31): display links that prefer < 60 go at the panel's rate; pages, icons and widgets keep their visibility
+during swipes; library pods rest off screen; no-op widget updates dropped; home stays under Control Center. Not measured.
+Still to look at there: locationd waiting for fairplayd, dasd `lastModulation` from 1970, `kIMDPersistenceLastBuild`,
+PSCI idle states, a DDR vote that drops when idle.
+
+**Other facts.** No fixes were carried automatically from `xnu/patches` (iOS 16) to the 26 kernel: check there first
+(0198, 0240 were missing). watchdogd exits every 10 s because the boot-args switch its monitoring off (status 0,
+harmless). Settled speed before these changes (2158 quiet, swaps a second): widgets page 8-17, pages ~20, Control Center
+12-24, library 8-16. GMEM instead of sysmem: no gain.
