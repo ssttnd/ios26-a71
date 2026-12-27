@@ -97,7 +97,7 @@ index af994d6..1b5e800 100644
    return failed("route preflight",(IOReturn)status);
   }
 - IOReturn error=state.tables.allocate(TableBytes,36,true,8u*1024u*1024u);
-+ IOReturn error=state.tables.allocate(TableBytes,36,true,TableBytes);
++ IOReturn error=state.tables.allocate(TableBytes,36,true,32u*1024u*1024u);
   if(error)return failed("table allocation",error);
 - error=NativeAdrenoPrepareSmmuMemory(&state.tables,32,36,ArenaStart,ArenaBytes,0,
 + error=NativeAdrenoPrepareSmmuMemory(&state.tables,ArenaBits,36,ArenaStart,ArenaBytes,0,
