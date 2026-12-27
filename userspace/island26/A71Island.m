@@ -114,8 +114,11 @@ static void IInstall(void) {
 //      every widget's controller down and make it again; the App Library stays prewarmed once it was;
 //   4  the App Library's pods are not updated while the library is off screen, and catch up as it comes into view;
 //   8  widget host updates that change nothing are left out;
-//   16 the home screen is not hidden and shown again around Control Center.
-static long ISmooth = 31;
+//   16 the home screen is not hidden and shown again around Control Center;
+//   32 (off) widgets on pages out of view are not paused either. It was part of 2. The port measured it again on
+//      2026-12-26: with those widgets left paused, frames of 33 ms and more in the home swipes went from 36-45 to 1-3;
+//   64 Control Center's status bar is kept from one presentation to the next instead of being built each time.
+static long ISmooth = 95;
 
 static BOOL ISameTypes(const char *a, const char *b) {      // alike but for the offsets the compiler chooses
     if (!a || !b) return NO;
@@ -217,7 +220,7 @@ static void ISmoothPages(void) {
     // a widget's icon on a page out of view is paused, which counts as obscured and takes its controller down
     Method eff = class_getInstanceMethod(iconClass, NSSelectorFromString(@"effectiveContentVisibility"));
     SEL sCtl = NSSelectorFromString(@"customIconImageViewController");
-    if (eff && [iconClass instancesRespondToSelector:sCtl] && [iconClass instancesRespondToSelector:sGet]) {
+    if ((ISmooth & 32) && eff && [iconClass instancesRespondToSelector:sCtl] && [iconClass instancesRespondToSelector:sGet]) {
         static long (*oEff)(id, SEL);
         oEff = (void *)method_getImplementation(eff);
         SEL sEff = method_getName(eff);
@@ -239,7 +242,7 @@ static void ISmoothPages(void) {
             oWarm(self, sWarm, on);
         }));
     }
-    ILOG("smooth: pages keep their visibility");
+    ILOG("smooth: pages keep their visibility, widgets out of view %s", ISmooth & 32 ? "go on" : "are paused");
 }
 
 @interface A71PodCall : NSObject
@@ -379,6 +382,58 @@ static void ISmoothControlCenter(void) {
     ILOG("smooth: the home screen stays under Control Center");
 }
 
+// -[CCUIHeaderPocketView setMode:orientationHint:]: mode 0 (dismissed) releases the status bar, 1 and 2 build a new one.
+typedef __attribute__((ns_returns_retained)) id (*IBarInitFn)(__attribute__((ns_consumed)) id, SEL, CGRect, id);
+static IBarInitFn IBarInitOld;
+static UIView *IBarParked;
+static int IBarInMode;
+static unsigned IBarReused;
+
+static __attribute__((ns_returns_retained)) id IBarInit(__attribute__((ns_consumed)) id self, SEL sel, CGRect frame, id scene) {
+    UIView *bar = IBarParked;
+    if (IBarInMode > 0 && bar) {
+        IBarParked = nil;
+        id has = ((id (*)(id, SEL))objc_msgSend)(bar, NSSelectorFromString(@"windowScene"));
+        if (!bar.superview && (!has || has == scene)) {
+            bar.transform = CGAffineTransformIdentity;
+            bar.frame = frame;
+            bar.alpha = 1;
+            bar.hidden = NO;
+            if (++IBarReused % 50 == 1) ILOG("smooth: Control Center's status bar used again (%u)", IBarReused);
+            return bar;
+        }
+    }
+    return IBarInitOld(self, sel, frame, scene);
+}
+
+static void ISmoothControlCenterBar(void) {
+    NSString *cls = @"CCUIHeaderPocketView";
+    Method mode = IFind(cls, @"setMode:orientationHint:", NO, "v32@0:8Q16q24");
+    Method get = IFind(cls, @"mode", NO, "Q16@0:8");
+    Method bar = IFind(cls, @"statusBar", NO, "@16@0:8");
+    Method init = IFind(@"CCUIStatusBar", @"initWithFrame:windowScene:", NO, "@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48");
+    Class barClass = NSClassFromString(@"CCUIStatusBar");
+    if (!mode || !get || !bar || !init || ![barClass isSubclassOfClass:[UIView class]] ||
+        ![barClass instancesRespondToSelector:NSSelectorFromString(@"windowScene")]) return;
+    SEL sMode = method_getName(mode), sGet = method_getName(get), sBar = method_getName(bar), sInit = method_getName(init);
+    static void (*oMode)(id, SEL, unsigned long, long);
+    oMode = (void *)method_getImplementation(mode);
+    IBarInitOld = (IBarInitFn)method_getImplementation(init);
+    // the class's own method, never an inherited one
+    if (!class_addMethod(barClass, sInit, (IMP)IBarInit, method_getTypeEncoding(init)))
+        method_setImplementation(class_getInstanceMethod(barClass, sInit), (IMP)IBarInit);
+    method_setImplementation(mode, imp_implementationWithBlock(^(id self, unsigned long m, long hint) {
+        if (m == 0 && !IBarParked && ((unsigned long (*)(id, SEL))objc_msgSend)(self, sGet) != 0) {
+            id b = ((id (*)(id, SEL))objc_msgSend)(self, sBar);
+            if ([b isMemberOfClass:barClass]) IBarParked = b;
+        }
+        IBarInMode++;
+        oMode(self, sMode, m, hint);
+        IBarInMode--;
+    }));
+    ILOG("smooth: Control Center keeps its status bar");
+}
+
 static void ISmoothInstall(void) {
     if (ISmooth & 1) ISmoothLinks();
     if (ISmooth & 2) ISmoothPages();
@@ -390,6 +445,7 @@ static void ISmoothInstall(void) {
         ISameValue(@"setVisibility:", @"visibility", NO);
     }
     if (ISmooth & 16) ISmoothControlCenter();
+    if (ISmooth & 64) ISmoothControlCenterBar();
 }
 
 // Permanent pill (preference AlwaysPill, default YES): an iPhone's idle island is the black sensor housing and
