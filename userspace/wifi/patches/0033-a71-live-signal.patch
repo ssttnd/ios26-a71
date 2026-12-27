@@ -1,0 +1,153 @@
+0033
+
+A71: the signal of the joined network from received frames, sent to the kernel (FW_SIGNAL) for the status bar.
+
+diff --git a/phone/wifi/bridge.c b/phone/wifi/bridge.c
+index 40fcf09..5358b93 100644
+--- a/phone/wifi/bridge.c
++++ b/phone/wifi/bridge.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include "flamewlan.h"
+@@ -136,6 +137,38 @@ static void on_join(const struct fw_join *j)
+ 	join_deadline = link_ms() + 35000;
+ }
+ 
++/*
++ * A71 (0033): the kernel is told the signal 3, 10 and 30 s after the join (wifid may not listen yet at the first), then
++ * when it has moved by 3 dB (at most every 5 s), and once a minute.
++ */
++static void bridge_signal(void)
++{
++	static uint64_t joined_at, sent_at;
++	static int sent, told;
++	uint64_t now = link_ms();
++	if (!radio_joined()) {
++		joined_at = 0;
++		return;
++	}
++	if (!joined_at) {
++		joined_at = now;
++		told = 0;
++	}
++	int due = told == 0 ? now - joined_at > 3000 : told == 1 ? now - joined_at > 10000 : told == 2 ? now - joined_at > 30000 :
++	    now - sent_at > 60000;
++	int32_t dbm = now - sent_at > 5000 || due ? radio_signal() : 0;
++	if (!dbm || (!due && abs(dbm - sent) < 3))
++		return;
++	if (due && told < 3)
++		told++;
++	sent = dbm;
++	sent_at = now;
++	bridge_send(FW_SIGNAL, &dbm, sizeof(dbm));
++	static unsigned said;
++	if (said++ < 12)
++		printf("[%6llu] bridge: signal %d dBm\n", (unsigned long long)now, (int)dbm);
++}
++
+ /* from wland's idle loop */
+ void bridge_poll(void)
+ {
+@@ -194,6 +227,8 @@ void bridge_poll(void)
+ 			break;
+ 		}
+ 	}
++	if (hello_sent)
++		bridge_signal();
+ 	uint64_t now = link_ms();
+ 	if (scan_pending && (radio_scans() > scans_at || now > scan_deadline)) {
+ 		scan_pending = 0;
+diff --git a/phone/wifi/flamewlan.h b/phone/wifi/flamewlan.h
+index de1af20..51a2039 100644
+--- a/phone/wifi/flamewlan.h
++++ b/phone/wifi/flamewlan.h
+@@ -31,6 +31,7 @@ enum {
+ 	FW_LEFT = 21,			/* int32_t */
+ 	FW_LINK = 22,			/* struct fw_link: frames can pass now (up), or no longer (left or lost) */
+ 	FW_RX = 23,			/* an Ethernet frame */
++	FW_SIGNAL = 24,			/* A71 (0033): int32_t dBm, how strongly the network joined is heard now */
+ };
+ 
+ #define FW_FRAME_MAX	1514
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index b0030af..69cf157 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -1280,6 +1280,32 @@ static void htt_start(void)
+ 	LOG("htt: VERSION_REQ %s", htt_send(m, sizeof(m)) ? "FAILED" : "sent");
+ }
+ 
++/*
++ * A71 (0033): the signal of the network joined. No scan runs while joined, so the strength known was the one from the
++ * scan before the join, for good. Every received frame carries it: the PPDU start words of its descriptor (ath10k's
++ * rx_ppdu_start: 16 bytes per chain, then rssi_comb), valid on the first MPDU of a PPDU (attention bit 0). As in ath10k,
++ * dB over a floor of -95 dBm. Smoothed over about 8 frames, in 1/16 dB.
++ */
++static int32_t sig16;
++static unsigned sig_seen;
++
++static void sig_take(uint64_t pa)
++{
++	if (!radio_joined()) {
++		sig16 = 0;
++		return;
++	}
++	if (!(rd32(pa + 4 * OFF_ATTENTION) & 1))
++		return;
++	uint32_t comb = rd32(pa + 4 * (OFF_PPDU_START + 4)) & 0xff;
++	if (comb == 0 || comb > 90)
++		return;
++	int32_t now = ((int32_t)comb - 95) * 16;
++	sig16 = sig16 ? sig16 + (now - sig16) / 8 : now;
++	if (sig_seen++ < 3)
++		LOG("signal: %d dBm in a received frame", (int)comb - 95);
++}
++
+ static void sta_rx_native(const uint8_t *f, uint32_t len);
+ static void htt_tx_compl(const uint8_t *p, uint32_t len);
+ 
+@@ -1309,6 +1335,7 @@ static void htt_rx(const uint8_t *p, uint32_t len)
+ 			    (pa - htt_buf_pa) % HTT_BUF_SIZE)
+ 				continue;
+ 			htt_msdus++;
++			sig_take(pa);
+ 			uint16_t mlen;
+ 			memcpy(&mlen, d + 8, 2);
+ 			if (mlen && mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
+@@ -2457,6 +2484,19 @@ int radio_joined(void)
+ 	return s_state == S_UP;
+ }
+ 
++/* A71 (0033): from the frames received since the join, else as the last scan heard it */
++int radio_signal(void)
++{
++	if (s_state != S_UP)
++		return 0;
++	if (sig16)
++		return (sig16 - 8) / 16;
++	for (uint32_t i = 0; i < nbss; i++)
++		if (!memcmp(bss[i].bssid, s_bssid, 6))
++			return bss[i].rssi;
++	return 0;
++}
++
+ /* the SSID (and BSSID) of the network joined or being joined (length; 0 when idle) */
+ unsigned radio_ssid(uint8_t ssid[32], uint8_t bssid[6])
+ {
+diff --git a/phone/wifi/radio.h b/phone/wifi/radio.h
+index cc05ddc..49cb076 100644
+--- a/phone/wifi/radio.h
++++ b/phone/wifi/radio.h
+@@ -28,6 +28,7 @@ struct radio_bss {
+ int radio_heard(unsigned i, struct radio_bss *out);	/* 0, or -1 past the last */
+ int radio_scanning(void);	/* a scan runs or is due */
+ int radio_joined(void);
++int radio_signal(void);		/* A71 (0033): dBm of the network joined, 0: not known */
+ unsigned radio_ssid(uint8_t ssid[32], uint8_t bssid[6]);	/* of the network joined or being joined; 0 when idle */
+ int radio_tx_ether(const uint8_t *frame, uint32_t len);	/* an Ethernet frame out; 0 = queued */
+ extern void (*radio_rx_hook)(const uint8_t *frame, uint32_t len);	/* Ethernet frames in */
