@@ -34,11 +34,11 @@ static void IFile(NSString *line) {
 #define ILOG(fmt, ...) do { NSString *s_ = [NSString stringWithFormat:@fmt, ##__VA_ARGS__]; \
     os_log(ILog, "A71ISLAND %{public}@", s_); IFile(s_); } while (0)
 
-// Points on the 414x896 pt screen. Apple's 2556 pill is 125 x 36.67 pt at 11.33 pt from the top; the A71 punch hole
+// Points. Apple's 2556 pill is 125 x 36.67 pt at 11.33 pt from the top; the A71 punch hole
 // sits at the top centre, inside that box.
-static double IScreenW = 414.0;
+static double IScreenW = 375.0;   // the scene in points (A71: 375x812); 414 put the kept-free area 20 pt too far right: no room for bars
 static double IIslandW = 125.0, IIslandH = 36.667, IIslandTop = 11.333;
-static double IAvoidW = 150.0;     // status bar keeps this width free around the pill
+static double IAvoidW = 137.0;     // status bar keeps this width free around the pill: 6 pt a side, as on the iPhone
 static double IShapeTop = -1, IShapeH = 0;   // status bar exclusion rect (ShapeTop/ShapeHeight), default = the pill
 static double IInterW = 9.0;       // privacy dot slot
 static long IHomeType = 0;         // 0 = SpringBoard's own
@@ -506,6 +506,7 @@ static void IRestartStalePosterBoard(void) {
 #define ICELL_FILE "/var/local/cell.bars"
 static NSHashTable *ICellPublishers;      // weak, main thread or under @synchronized
 static Class ICellPubClass;
+static BOOL ICellPrime;            // see ICellPush
 
 static BOOL ICellRead(int *sim, int *reg, int *bars, char op[64]) {
     char line[160] = "";
@@ -535,6 +536,11 @@ static void ICellApply(id data) {
     if (![data respondsToSelector:NSSelectorFromString(@"setSIMOneInfo:")] || !ICellRead(&sim, &reg, &bars, op)) return;
     id info = [[data valueForKey:@"SIMOneInfo"] mutableCopy] ?: [NSClassFromString(@"STMutableTelephonyStatusDomainSIMInfo") new];
     if (!info) return;
+    if (ICellPrime) {
+        sim = !(sim == 1);
+        reg = reg == 1 ? 2 : 1;
+        bars = bars == 1 ? 2 : 1;
+    }
     BOOL card = sim == 1;
     int state = !card ? 0 : reg == 1 ? 2 : reg == 2 ? 1 : 0;
     NSString *name = !card ? @"No SIM" : state == 2 ? (op[0] ? [NSString stringWithUTF8String:op] : nil)
@@ -568,8 +574,16 @@ static void ICellPush(const char *why) {
         if (!own) own = [ICellPubClass new];
         if (own) all = @[ own ];
     }
-    for (id p in all)
-        ((void (*)(id, SEL, id))objc_msgSend)(p, NSSelectorFromString(@"updateDataWithBlock:"), ^(id d, void *ctx) {});
+    // systemstatusd outlives SpringBoard and keeps the last state; a publisher sends it only what differs from its own
+    // empty start. "No card, 0 bars" is that empty start, so bars of the previous SpringBoard stayed. The first time every
+    // field is changed twice: to something else, then to the truth.
+    static BOOL primed;
+    for (int round = primed ? 1 : 0; round < 2; round++) {
+        ICellPrime = round == 0;
+        for (id p in all)
+            ((void (*)(id, SEL, id))objc_msgSend)(p, NSSelectorFromString(@"updateDataWithBlock:"), ^(id d, void *ctx) {});
+    }
+    primed = YES;
     int sim = -1, reg = -1, bars = -1;
     char op[64];
     BOOL ok = ICellRead(&sim, &reg, &bars, op);
