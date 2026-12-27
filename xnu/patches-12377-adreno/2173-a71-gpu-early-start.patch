@@ -1,0 +1,192 @@
+2173: the GPU starts as soon as touch has voted the shared rails up, not after a fixed 15 s; RPMh votes wait for each other.
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 49ea8ab..b96056d 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -774,10 +774,29 @@ sweet_gpu_arc_thread(void *arg, wait_result_t result)
+ 	/* 0195: sweetgpudelay=s. Before backboardd starts there is nothing to restart for Metal. */
+ 	uint32_t delay_s = 15;	/* 0204: was 60; with sweetm2restart=2 SpringBoard comes back with the GPU */
+ 	(void)PE_parse_boot_argn("sweetgpudelay", &delay_s, sizeof(delay_s));
+-	printf("SWEET ADRENO: start in %u s\n", delay_s);
++	printf("SWEET ADRENO: start when the rails are up, within %u s\n", delay_s);
+ 	clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
+-	(void)assert_wait_deadline(&sleep_chan, THREAD_UNINT, deadline);
+-	thread_block(THREAD_CONTINUE_NULL);
++	if (stage >= 4) {
++		/*
++		 * 2173: the start needs the shared rails voted up, which touch does first (EAGAIN until then). Start as soon as
++		 * that holds; sweetgpudelay is only the longest wait.
++		 */
++		unsigned waited_ms = 0;
++		while (mach_absolute_time() < deadline) {
++			uint64_t step;
++			if (sweet_rpmh_arc_require("mx.lvl", 65) == 0 && sweet_rpmh_arc_require("cx.lvl", 65) == 0) {
++				break;
++			}
++			clock_interval_to_deadline(100, NSEC_PER_MSEC, &step);
++			(void)assert_wait_deadline(&sleep_chan, THREAD_UNINT, step);
++			thread_block(THREAD_CONTINUE_NULL);
++			waited_ms += 100;
++		}
++		printf("SWEET ADRENO: rails after %u ms\n", waited_ms);
++	} else {
++		(void)assert_wait_deadline(&sleep_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
+ 	if (stage >= 4) {
+ 		printf("SWEET ADRENO: CX controller v2 starting; no GPU core access\n");
+ 		int error = sweet_gpu_power_cx();
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 69dd051..7e35a94 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -78,6 +78,22 @@ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+ static uint32_t rh_db_size;
+ static unsigned rh_ncpt;
+ static unsigned rh_lock;
++
++/*
++ * 2173: the GPU bring-up, Wi-Fi, the modem and touch vote at the same time during the boot. A vote takes well under a
++ * millisecond, so wait up to 50 ms for the other one instead of failing with EBUSY at once.
++ */
++static int
++rh_take_lock(void)
++{
++	for (unsigned i = 0; i < 2500; i++) {
++		if (!__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++			return 1;
++		}
++		delay(20);
++	}
++	return 0;
++}
+ static bool rh_poisoned;
+ static bool rh_touch_ready; /* protected by rh_lock; ARC reads run after L11C */
+ 
+@@ -482,7 +498,7 @@ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ 		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -609,7 +625,7 @@ sweet_rpmh_arc_probe(const char *res)
+ 	if (!rh_arc_name(res) && (!res || strcmp(res, "xo.lvl"))) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -645,7 +661,7 @@ sweet_rpmh_adreno_votes(uint32_t *gpu, uint32_t *gmu)
+ {
+  if (!gpu || !gmu) return EINVAL;
+  *gpu = *gmu = 0;
+- if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++ if (!rh_take_lock()) return EBUSY;
+  const char *names[] = {"gfx.lvl", "cx.lvl", "mx.lvl"};
+  const uint32_t address[] = {0x30050, 0x30000, 0x30010};
+  uint32_t levels[3][RH_ARC_MAX_LEVELS] = {{0}};
+@@ -686,7 +702,7 @@ sweet_rpmh_adreno_level_vote(unsigned level, uint32_t *vote, unsigned *mx_level)
+ {
+  if (!vote || !mx_level || !level) return EINVAL;
+  *vote = 0; *mx_level = 0;
+- if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++ if (!rh_take_lock()) return EBUSY;
+  const char *names[] = {"gfx.lvl", "mx.lvl"};
+  const uint32_t address[] = {0x30050, 0x30010};
+  uint32_t levels[2][RH_ARC_MAX_LEVELS] = {{0}};
+@@ -754,7 +770,7 @@ sweet_rpmh_arc_read(const char *res)
+ 	if (!rh_arc_name(res)) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -800,7 +816,7 @@ sweet_rpmh_arc_require(const char *res, unsigned minimum)
+ {
+ 	if (!rh_arc_name(res) || minimum <= 1)
+ 		return EINVAL;
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE))
++	if (!rh_take_lock())
+ 		return EBUSY;
+ 	int error = EIO;
+ 	struct rh_res found = {0};
+@@ -870,7 +886,7 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
+ 			return EPERM;
+ 		}
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -917,7 +933,7 @@ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ 	    x > (memory ? 0x3fffu : 16u) || y > (memory ? 0x3fffu : 16u) || (!x && !y)) {
+ 		return EPERM;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -951,7 +967,7 @@ sweet_rpmh_bcm_clock(const char *res, uint64_t hz)
+ 	if (!res || strcmp(res, "IP0") || !hz || hz > 400000000ull) {
+ 		return EPERM;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -992,7 +1008,7 @@ sweet_rpmh_arc_raise(const char *res, unsigned target_vlvl)
+ 	if (!res || (strcmp(res, "gfx.lvl") && strcmp(res, "mx.lvl")) || target_vlvl == 0) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -1084,7 +1100,7 @@ sweet_rpmh_arc_floor(const char *res, unsigned vlvl)
+ 	if (!res || (strcmp(res, "gfx.lvl") && strcmp(res, "mx.lvl"))) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -1119,7 +1135,7 @@ sweet_rpmh_usb_rails(void)
+ 		const char *res;
+ 		unsigned    mv;
+ 	} rail[] = { { "ldoa4", 880 }, { "ldoa11", 1800 }, { "ldoa17", 3075 } };
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -1612,7 +1628,7 @@ sweet_rpmh_ddr_low(int low)
+ 	int error = 0;
+ 	for (unsigned i = 0; i < 2 && !error; i++) {
+ 		if (calm[i] == 0) {
+-			if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++			if (!rh_take_lock()) {
+ 				return EBUSY;
+ 			}
+ 			struct rh_res found = {0};
+@@ -1654,7 +1670,7 @@ sweet_rpmh_lookup(const char *res, uint32_t *address)
+ 	if (!res || !address) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take_lock()) {
+ 		return EBUSY;
+ 	}
+ 	struct rh_res found = {0};
