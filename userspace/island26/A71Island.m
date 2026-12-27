@@ -176,35 +176,38 @@ static long IFolderVisibility = -1;
 static BOOL ILibraryWarm;
 
 static void ISmoothPages(void) {
-    Method update = IFind(@"SBFolderView", @"updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:", YES, "v36@0:8B16q20@28");
-    if (!update) update = IFind(@"SBFolderView", @"updateVisibleCellsPrefetchingNextIconIfPossible:defaultContentVisibility:prefetchingContext:", YES, "v36@0:8B16Q20@28");
+    // iOS 26: the folder's columns are shown and hidden by -updateVisibleColumnRange (iOS 27 has a longer method)
+    Method update = IFind(@"SBFolderView", @"updateVisibleColumnRange", NO, "v16@0:8");
     Method list = IFind(@"SBIconListView", @"setContentVisibility:", NO, "v24@0:8Q16");
     if (!list) list = IFind(@"SBIconListView", @"setContentVisibility:", NO, "v24@0:8q16");
     Method icon = IFind(@"SBIconView", @"setContentVisibility:", NO, "v24@0:8Q16");
     if (!icon) icon = IFind(@"SBIconView", @"setContentVisibility:", NO, "v24@0:8q16");
     Class iconClass = NSClassFromString(@"SBIconView");
-    if (!list || !icon || !update) return;
-    static void (*oUpdate)(id, SEL, BOOL, long, id);
+    SEL sGet = NSSelectorFromString(@"contentVisibility");
+    if (!list || !icon || !update || ![NSClassFromString(@"SBFolderView") instancesRespondToSelector:sGet]) return;
+    static void (*oUpdate)(id, SEL);
     static void (*oList)(id, SEL, long);
     static void (*oIcon)(id, SEL, long);
     oUpdate = (void *)method_getImplementation(update);
     oList = (void *)method_getImplementation(list);
     oIcon = (void *)method_getImplementation(icon);
     SEL sUpdate = method_getName(update), sVis = method_getName(list);
-    method_setImplementation(update, imp_implementationWithBlock(^(id self, BOOL prefetch, long visibility, id context) {
+    method_setImplementation(update, imp_implementationWithBlock(^(id self) {
         long saved = IFolderVisibility;
-        IFolderVisibility = visibility;
-        oUpdate(self, sUpdate, prefetch, visibility, context);
+        IFolderVisibility = ((long (*)(id, SEL))objc_msgSend)(self, sGet);
+        oUpdate(self, sUpdate);
         IFolderVisibility = saved;
     }));
     method_setImplementation(list, imp_implementationWithBlock(^(id self, long v) {
-        oList(self, sVis, IFolderVisibility == 0 && (v == 1 || v == 2) ? 0 : v);
+        BOOL keep = IFolderVisibility == 0 && (v == 1 || v == 2);
+        static unsigned kept;
+        if (keep && ++kept % 200 == 1) ILOG("smooth: a page out of view keeps its icons (%u)", kept);
+        oList(self, sVis, keep ? 0 : v);
     }));
     method_setImplementation(icon, imp_implementationWithBlock(^(id self, long v) {
         if ((IFolderVisibility == 0 && (v == 1 || v == 2)) || (v == 3 && object_getClass(self) == iconClass)) v = 0;
         oIcon(self, sVis, v);
     }));
-    SEL sGet = NSSelectorFromString(@"contentVisibility");
     Method upd = IFind(@"SBIconListView", @"updateIconViewVisibility", NO, "v16@0:8");
     if (upd && [NSClassFromString(@"SBIconListView") instancesRespondToSelector:sGet]) {
         static void (*oUpd)(id, SEL);
@@ -389,12 +392,11 @@ static UIView *IBarParked;
 static int IBarInMode;
 static unsigned IBarReused;
 
-static __attribute__((ns_returns_retained)) id IBarInit(__attribute__((ns_consumed)) id self, SEL sel, CGRect frame, id scene) {
+static __attribute__((ns_returns_retained)) id IBarInit(__attribute__((ns_consumed)) id self, SEL sel, CGRect frame, id screen) {
     UIView *bar = IBarParked;
     if (IBarInMode > 0 && bar) {
         IBarParked = nil;
-        id has = ((id (*)(id, SEL))objc_msgSend)(bar, NSSelectorFromString(@"windowScene"));
-        if (!bar.superview && (!has || has == scene)) {
+        if (!bar.superview) {               // there is one screen
             bar.transform = CGAffineTransformIdentity;
             bar.frame = frame;
             bar.alpha = 1;
@@ -403,7 +405,7 @@ static __attribute__((ns_returns_retained)) id IBarInit(__attribute__((ns_consum
             return bar;
         }
     }
-    return IBarInitOld(self, sel, frame, scene);
+    return IBarInitOld(self, sel, frame, screen);
 }
 
 static void ISmoothControlCenterBar(void) {
@@ -411,10 +413,9 @@ static void ISmoothControlCenterBar(void) {
     Method mode = IFind(cls, @"setMode:orientationHint:", NO, "v32@0:8Q16q24");
     Method get = IFind(cls, @"mode", NO, "Q16@0:8");
     Method bar = IFind(cls, @"statusBar", NO, "@16@0:8");
-    Method init = IFind(@"CCUIStatusBar", @"initWithFrame:windowScene:", NO, "@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48");
+    Method init = IFind(@"CCUIStatusBar", @"initWithFrame:screen:", NO, "@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48");
     Class barClass = NSClassFromString(@"CCUIStatusBar");
-    if (!mode || !get || !bar || !init || ![barClass isSubclassOfClass:[UIView class]] ||
-        ![barClass instancesRespondToSelector:NSSelectorFromString(@"windowScene")]) return;
+    if (!mode || !get || !bar || !init || ![barClass isSubclassOfClass:[UIView class]]) return;
     SEL sMode = method_getName(mode), sGet = method_getName(get), sBar = method_getName(bar), sInit = method_getName(init);
     static void (*oMode)(id, SEL, unsigned long, long);
     oMode = (void *)method_getImplementation(mode);
