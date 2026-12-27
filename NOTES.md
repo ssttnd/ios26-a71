@@ -3949,3 +3949,35 @@ An "Allow widgets from Maps to use your location?" question was left unanswered.
 **Not started:** the four speed measurements on this build, App Library redraw, glass flicker, changing the wallpaper from
 Settings, Battery glyph in Settings, black quarter in the wallpaper snapshot.
 **To clean up later:** test files in `/var/tmp` (`dd`, `cainfo`, `spin-*`, `*.sh`) and the extra `com.apple.IconsCache.*` folders.
+
+## 2026-12-27, night: status bar, News, what stops the App Store and Weather, kernels 2168 and 2169
+
+**Status bar: done (observed on the screen).** A71Island run 52151649123. The free area around the island was centred for a
+414 pt screen, ours is 375: the icons did not fit and the cellular bars were hidden. Now 375 and 137 pt wide (6 pt beside the
+island, as on the iPhone). The cellular block fills the SIM's service and signal in the telephony status domain from
+`/var/local/cell.bars`. Without a card iOS draws four small grey dots. Bars stayed after the test data was gone because
+`systemstatusd` keeps the last state over a SpringBoard restart and a publisher sends only what differs from its empty start;
+the first publication now changes every field twice. That a real card gives real bars is untested (both slots are empty).
+
+**News works (observed):** welcome page passed, notifications declined, "Today" shows stories with pictures. The widget still
+says "No Stories"; cause unknown.
+
+**App Store: "Cannot Connect" on every page.** Network, bag and app.js load. From the log: `AMSMediaTokenService: Token request
+encoding failed`, `AMSErrorDomain Code=12 "Mescal Failed: Failed to fetch hardware info"`, `Failed to determine FairPlay device
+type`. The catalogue token request has to be signed by FairPlay for real Apple hardware. Forging that identity is not done here
+(same decision as before for sign-in and downloads). fairplayd is out of our job list since 11-19 because it exits at once.
+
+**Weather: probably the same wall (guess, from names only).** WeatherDaemon has `WDSJWTMescalSigner` and
+`httpHeaderMescalAuthenticationKey`, and weatherd is a `fairplay-client`. Its log shows no error for the request itself. To be
+confirmed with the Weather app's own log.
+
+**Speed on 2167 (12 s per scene, swaps/s of the USB log windows):** pages 19-31, widgets 14, App Library 14-27, Control Center 35-45.
+Before (2158): pages ~20, widgets 8-17, library 8-16, Control Center 12-24. In the widget scene half of WidgetRenderer's main
+thread samples are a wait for a buffer map/alloc in the kernel. `SWEET RENDER` windows: map 1.6-3.4 ms and free 1.1-2.7 ms on average,
+500-800 of each per 10 s, all under the lock a submission needs; about 30800 of 65536 spans mapped.
+
+**Kernel 2168** (run 52150962142): the modem image goes through a write-combining window (its load takes over a minute, so Wi-Fi
+and SSH come up 150-180 s after a reboot; do not take that for a failure), Metal address space in 48 pieces of 32 MiB (posters of
+the wallpaper gallery were refused a slot and crashed).
+**Kernel 2169** (run 52152631808): map and unmap no longer walk all spans a dozen times; the existing ranges are proved whole every
+64th update as before. New log line `SWEET RENDER: vm us:` gives the time per phase.
